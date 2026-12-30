@@ -63,6 +63,7 @@ local USER_AUTO_START = AUTO_START == true
 -- 内部常量
 -- ============================================================
 local VERSION = "2.0"
+local KEYCODES = { [1] = Enum.KeyCode.One, [2] = Enum.KeyCode.Two, [3] = Enum.KeyCode.Three, [4] = Enum.KeyCode.Four }
 local CELL = 10
 local SAVE_KEY = AT_SAVE_KEY or "AT_jobs_v1.json"
 
@@ -486,13 +487,88 @@ local function registerTowerModel(m, tid)
 	end
 end
 
--- 只在"你刚手动操作过"之后的短时间里才记录新模型，
--- 避免把地图/刷怪/敌人模型当成塔（小怪的问题就是这里来的）
+-- ============================================================
+-- 手动抓取（"只记玩家自己放的塔"）
+-- ============================================================
 local manualActivateAt = 0
-local MANUAL_WINDOW = 2.5 -- 秒：按数字键/点选塔按钮后多久内算"正在放塔"
+local MANUAL_WINDOW = 120 -- 秒：按选塔键/选塔按钮后的手动窗口
 
 local function markManualActivate()
 	manualActivateAt = os.clock()
+end
+
+-- 这个模型能不能算"我放的塔"：
+--   1. 必须是你刚按过选塔键/点过选塔按钮之后（窗口内）才加入的
+--   2. 不能是别人的塔：找不到塔主信息的一律不算
+--   3. 不能是怪：带 Humanoid 的、会动的都不算
+local function belongsToMe(m, owner)
+	if owner ~= nil then
+		if owner == LocalPlayer or owner == LocalPlayer.UserId then
+			return true
+		end
+		local myUserId = tostring(LocalPlayer.UserId)
+		if tostring(owner) == myUserId then
+			return true
+		end
+		return false -- 明确是别人的
+	end
+	-- 没找到塔主信息：仍是"刚操作窗口 + 落地 + 不会动"的模型 → 当作是自己放的
+	-- （很多游戏不会给塔模型写 Owner 属性）
+	return true
+end
+
+local function ownerInfoOf(m)
+	if not m then
+		return nil
+	end
+	for _, attr in ipairs({ "OwnerId", "OwnerUserId", "Owner", "PlayerId", "UserId", "Creator" }) do
+		local ok, v = pcall(function() return m:GetAttribute(attr) end)
+		if ok and v ~= nil then
+			return v
+		end
+	end
+	return nil
+end
+
+-- 判断某个 Model 是不是"我自己刚放的塔"（手动窗口 + 归属 + 稳定）
+local function isMyJustPlacedTower(m, ctxTowerKey)
+	if not m or placedSeen[m] then
+		return false, "seen"
+	end
+	-- 怪先排除
+	if m:FindFirstChildWhichIsA("Humanoid") then
+		return false, "humanoid"
+	end
+	local owner = ownerInfoOf(m)
+	if owner ~= nil and not belongsToMe(m, owner) then
+		return false, "别人放的(owner=" .. tostring(owner) .. ")"
+	end
+	-- 不管有没有 owner，都要求"手动操作窗口内"（只有你刚按过选塔键/点过选塔按钮后才算）
+	-- 窗口内 = 刚按过选塔键/选塔按钮的一小段时间内（120 秒）
+	local dt = os.clock() - manualActivateAt
+	if manualActivateAt > 0 and dt <= MANUAL_WINDOW then
+		return true, "ok"
+	end
+	return false, "不在手动窗口"
+end
+
+local function tryRecordModel(m, ctxTowerKey)
+	local ok, why = isMyJustPlacedTower(m, ctxTowerKey)
+	if not ok then
+		return false, why
+	end
+	local base = anchorPartOf(m)
+	if not base then
+		return false, "no part"
+	end
+	if not looksLikeTower(m) then
+		return false, "looksLikeTower=false"
+	end
+	if isMoving(m, base) then
+		return false, "会动(怪)"
+	end
+	registerTowerModel(m, ctxTowerKey or lastTowerKey or 1)
+	return true, "recorded"
 end
 
 -- 按数字键（或点选塔按钮）时，除了选塔本身，还要让脚本知道你在放塔
@@ -504,6 +580,10 @@ local function bindRecordInputs()
 			local k = input.KeyCode
 			if k == Enum.KeyCode.One or k == Enum.KeyCode.Two
 				or k == Enum.KeyCode.Three or k == Enum.KeyCode.Four then
+				lastTowerKey = (k == Enum.KeyCode.One and 1)
+					or (k == Enum.KeyCode.Two and 2)
+					or (k == Enum.KeyCode.Three and 3)
+					or 4
 				markManualActivate()
 			end
 		end
@@ -532,7 +612,7 @@ local function startRecord()
 	manualActivateAt = 0
 	bindRecordInputs()
 
-	-- 1) 明确带塔种信息的模型：直接记
+	-- 只走一条路：新出现的模型 → tryRecordModel（手动窗口 + 归属 + 稳定 + 不是怪）
 	local conn = workspace.DescendantAdded:Connect(function(inst)
 		if not recording then
 			return
@@ -545,39 +625,12 @@ local function startRecord()
 		if not m.Parent then
 			return
 		end
-		local tid = towerFromModel(m)
-		if tid then
-			registerTowerModel(m, tid)
+		local ok, why = tryRecordModel(m, lastTowerKey)
+		if not ok and why ~= "seen" then
+			log(string.format("候选 %s 忽略：%s", tostring(m.Name), tostring(why)))
 		end
 	end)
 	table.insert(recordConns, conn)
-
-	-- 2) 兜底：名字里没有塔种的，按"你刚操作过 + 落在地上 + 不太高"来认
-	local conn2 = workspace.DescendantAdded:Connect(function(inst)
-		if not recording then
-			return
-		end
-		-- 只在你刚按过选塔键/点过按钮的短时间内记录；否则直接忽略（刷出来的小怪不会记）
-		if (os.clock() - manualActivateAt) > MANUAL_WINDOW then
-			return
-		end
-		local m = inst:IsA("Model") and inst or inst:FindFirstAncestorOfClass("Model")
-		if not m or placedSeen[m] then
-			return
-		end
-		task.wait(0.35) -- 等模型放稳
-		if not m.Parent or placedSeen[m] then
-			return
-		end
-		if towerFromModel(m) == nil and looksLikeTower(m) then
-			-- 再验一次"是不是会动"：小怪走两步就露馅
-			if isMoving(m, anchorPartOf(m)) then
-				return
-			end
-			registerTowerModel(m, lastTowerKey or 1)
-		end
-	end)
-	table.insert(recordConns, conn2)
 
 	log("开始记录，手动放塔吧。记完调 JobMgr.StopRecord()")
 end
@@ -638,7 +691,7 @@ local function placeOnce(job)
 	local okKey = false
 	local errKey = nil
 	if CONFIG.UseButton then
-		local okBtn, btnErr = tapTowerButton(towerKey, Enum.KeyCode[tostring(towerKey)])
+		local okBtn, btnErr = tapTowerButton(towerKey, KEYCODES[towerKey])
 		if okBtn then
 			okKey = true
 			lastTowerKey = towerKey
@@ -647,7 +700,7 @@ local function placeOnce(job)
 		end
 	end
 	if not okKey then
-		okKey, errKey = sendKey(Enum.KeyCode[tostring(towerKey)])
+		okKey, errKey = sendKey(KEYCODES[towerKey])
 		if okKey then
 			lastTowerKey = towerKey
 		end
@@ -931,21 +984,14 @@ local function scanNewModels()
 		if placedSeen[m] then
 			continue
 		end
-		local tid = towerFromModel(m)
-		if tid then
-			registerTowerModel(m, tid)
+		local ok, why = tryRecordModel(m, lastTowerKey)
+		if ok then
+			-- 记录成功（tryRecordModel 里会打日志）
 		else
 			local base = anchorPartOf(m)
 			local parts = allBaseParts(m)
-			log(string.format("新模型: %s parts=%d pos=%s inWindow=%s",
-				tostring(m.Name), #parts, tostring(base and base.Position), tostring(inWindow)))
-			if inWindow and base and looksLikeTower(m) then
-				if isMoving(m, base) == false then
-					registerTowerModel(m, lastTowerKey or 1)
-				else
-					log("  → 会动，判定为小怪，忽略")
-				end
-			end
+			log(string.format("新模型: %s parts=%d pos=%s inWindow=%s → 忽略(%s)",
+				tostring(m.Name), #parts, tostring(base and base.Position), tostring(inWindow), tostring(why)))
 		end
 	end
 end
@@ -953,6 +999,7 @@ end
 function API.Record()
 	RECORDED = {}
 	placedSeen = {}
+	manualActivateAt = 0
 	recordSnap = snapshotModels() -- 记录开始时的模型快照
 	startRecord()
 	-- 兜底轮询：每 0.3 秒扫一遍"新冒出来、还在地上、不会动"的模型
@@ -1253,11 +1300,16 @@ if USER_JOBS and #USER_JOBS > 0 then
 	API.SetJobs(USER_JOBS)
 end
 
-pcall(function()
-	if readfile then
-		API.Load()
-	end
-end)
+-- 不再一打开就自动读盘：上次保存的旧记录会让人误以为"没放塔却读了 12 个位置"。
+-- 要读旧记录时手动执行 JobMgr.Load()。
+-- （想自动读盘就设 AUTO_LOAD_RECORD = true）
+if AUTO_LOAD_RECORD then
+	pcall(function()
+		if readfile then
+			API.Load()
+		end
+	end)
+end
 
 local function safeBuildPanel()
 	local ok, err = pcall(buildPanel)
