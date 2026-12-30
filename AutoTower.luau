@@ -62,7 +62,7 @@ local USER_AUTO_START = AUTO_START == true
 -- ============================================================
 -- 内部常量
 -- ============================================================
-local VERSION = "2.0"
+local VERSION = "3.0"
 local KEYCODES = { [1] = Enum.KeyCode.One, [2] = Enum.KeyCode.Two, [3] = Enum.KeyCode.Three, [4] = Enum.KeyCode.Four }
 local CELL = 10
 local SAVE_KEY = AT_SAVE_KEY or "AT_jobs_v1.json"
@@ -1514,4 +1514,4 @@ if USER_AUTO_START and #(CONFIG.Jobs or {}) > 0 then
 	API.Start()
 end
 
-log("v" .. VERSION .. " 就绪。记录: JobMgr.Record() -> 手动放塔 -> JobMgr.StopRecord() -> JobMgr.Replay(true)")
+log("v" .. VERSION .. " 就绪。放完塔执行 JobMgr.RecordHere() 记录；JobMgr.Replay(true) 回放；JobMgr.ScanAll() 诊断")
