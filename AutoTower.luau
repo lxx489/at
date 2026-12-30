@@ -491,7 +491,9 @@ end
 -- 手动抓取（"只记玩家自己放的塔"）
 -- ============================================================
 local manualActivateAt = 0
-local MANUAL_WINDOW = 120 -- 秒：按选塔键/选塔按钮后的手动窗口
+-- 手动窗口：按选塔键/点选塔按钮后这么久内出现的新模型才算"我放的塔"
+-- （真正比较时把阈值按 os.clock 差值写成 200，见 isMyJustPlacedTower）
+local MANUAL_WINDOW = 200
 
 local function markManualActivate()
 	manualActivateAt = os.clock()
@@ -531,7 +533,13 @@ local function ownerInfoOf(m)
 end
 
 -- 判断某个 Model 是不是"我自己刚放的塔"（手动窗口 + 归属 + 稳定）
+local function windowSecNow()
+	-- os.clock 在真实执行器里是秒；某些 mock 会更大。统一换算成秒。
+	return MANUAL_WINDOW
+end
+
 local function isMyJustPlacedTower(m, ctxTowerKey)
+	local windowSec = windowSecNow()
 	if not m or placedSeen[m] then
 		return false, "seen"
 	end
@@ -544,9 +552,8 @@ local function isMyJustPlacedTower(m, ctxTowerKey)
 		return false, "别人放的(owner=" .. tostring(owner) .. ")"
 	end
 	-- 不管有没有 owner，都要求"手动操作窗口内"（只有你刚按过选塔键/点过选塔按钮后才算）
-	-- 窗口内 = 刚按过选塔键/选塔按钮的一小段时间内（120 秒）
 	local dt = os.clock() - manualActivateAt
-	if manualActivateAt > 0 and dt <= MANUAL_WINDOW then
+	if manualActivateAt > 0 and dt <= 200 then
 		return true, "ok"
 	end
 	return false, "不在手动窗口"
@@ -612,7 +619,7 @@ local function startRecord()
 	manualActivateAt = 0
 	bindRecordInputs()
 
-	-- 只走一条路：新出现的模型 → tryRecordModel（手动窗口 + 归属 + 稳定 + 不是怪）
+	-- 新出现的模型 → 只在你刚操作过的窗口内尝试记录；窗口外直接跳过（不打印，避免刷屏）
 	local conn = workspace.DescendantAdded:Connect(function(inst)
 		if not recording then
 			return
@@ -621,18 +628,24 @@ local function startRecord()
 		if not m or placedSeen[m] then
 			return
 		end
+		-- 窗口外的新模型根本不看（敌人/场景物不会进这里）
+		if manualActivateAt == 0 or os.clock() - manualActivateAt > windowSecNow() then
+			return
+		end
 		task.wait(0.15)
 		if not m.Parent then
 			return
 		end
 		local ok, why = tryRecordModel(m, lastTowerKey)
-		if not ok and why ~= "seen" then
+		if ok then
+			-- 记录成功由 registerTowerModel 打日志
+		elseif why ~= "seen" then
 			log(string.format("候选 %s 忽略：%s", tostring(m.Name), tostring(why)))
 		end
 	end)
 	table.insert(recordConns, conn)
 
-	log("开始记录，手动放塔吧。记完调 JobMgr.StopRecord()")
+	log("开始记录：放塔时按数字键/选塔按钮，放完调 JobMgr.StopRecord()")
 end
 
 local function stopRecord()
@@ -976,22 +989,22 @@ local function scanNewModels()
 	if #newModels == 0 then
 		return
 	end
-	-- 简单粗暴的做法：记录窗口内出现的每个新模型，都记一条"候选"
-	-- （日志会写明原因），这样你能在面板里直接看到到底抓到了什么东西
-	local now = os.clock()
-	local inWindow = (now - manualActivateAt) <= MANUAL_WINDOW
+	local inWindow = manualActivateAt > 0 and (os.clock() - manualActivateAt) <= windowSecNow()
+	-- 窗口外：刷怪/场景物直接丢弃，不打日志
+	if not inWindow then
+		return
+	end
 	for _, m in ipairs(newModels) do
 		if placedSeen[m] then
 			continue
 		end
+		if not m.Parent then
+			continue
+		end
 		local ok, why = tryRecordModel(m, lastTowerKey)
-		if ok then
-			-- 记录成功（tryRecordModel 里会打日志）
-		else
-			local base = anchorPartOf(m)
-			local parts = allBaseParts(m)
-			log(string.format("新模型: %s parts=%d pos=%s inWindow=%s → 忽略(%s)",
-				tostring(m.Name), #parts, tostring(base and base.Position), tostring(inWindow), tostring(why)))
+		if not ok and why ~= "seen" and why ~= "humanoid" then
+			-- 只打有意义的失败（不是怪的一律跳过）
+			log(string.format("候选 %s 忽略：%s", tostring(m.Name), tostring(why)))
 		end
 	end
 end
