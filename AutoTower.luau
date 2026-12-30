@@ -349,6 +349,9 @@ local placedSeen = {}
 local lastTowerKey = nil -- 最近一次"选塔"用的塔种（按键/按钮），兜底识别用
 local recordSnap = nil    -- 记录开始时的 workspace 模型快照
 
+-- 调试记录最后一次失败的原因，面板日志里能看到
+local lastRecordDebug = ""
+
 local function addRecorded(tower, pos)
 	if not tower or not pos then
 		return false
@@ -807,6 +810,84 @@ function API.GetLog()
 	return out
 end
 
+-- 记录排查：把 workspace 里"像塔"的 Model 打一遍（名字/零件数/位置）
+function API.Scan()
+	log("=== Scan: 像塔的 Model ===")
+	local n = 0
+	for _, d in ipairs(workspace:GetDescendants()) do
+		if d:IsA("Model") then
+			local name = tostring(d.Name)
+			local hit = string.find(name, "Tower") or string.find(name, "tower")
+				or string.find(name, "Gatling") or string.find(name, "Cannon")
+				or string.find(name, "Frost") or string.find(name, "Tesla")
+			if not hit then
+				local ok, attrs = pcall(function() return d:GetAttributes() end)
+				if ok and typeof(attrs) == "table" then
+					for k in pairs(attrs) do
+						if string.find(tostring(k), "Tower") or string.find(tostring(k), "tower") then
+							hit = true
+							break
+						end
+					end
+				end
+			end
+			if hit then
+				n = n + 1
+				if n <= 20 then
+					local base = anchorPartOf(d)
+					local parts = allBaseParts(d)
+					log(string.format("  [%s] parts=%d pos=%s parent=%s",
+						name, #parts, tostring(base and base.Position), tostring(d.Parent and d.Parent.Name)))
+				end
+			end
+		end
+	end
+	log("Scan 命中 = " .. n)
+	return API
+end
+
+-- 记录排查：看看"最近 30 秒内新出现的模型"（哪怕名字不像塔）
+local function snapshotModels()
+	local ids = {}
+	for _, d in ipairs(workspace:GetDescendants()) do
+		if d:IsA("Model") then
+			ids[d] = true
+		end
+	end
+	return ids
+end
+
+local function modelsAddedSince(snap)
+	local out = {}
+	for _, d in ipairs(workspace:GetDescendants()) do
+		if d:IsA("Model") and not snap[d] then
+			table.insert(out, d)
+		end
+	end
+	return out
+end
+
+function API.RecentModels()
+	log("=== Scan: 最近出现的模型 ===")
+	if not recordSnap then
+		recordSnap = snapshotModels()
+		log("建立快照，稍后再调用 JobMgr.RecentModels() 看新模型")
+		return API
+	end
+	local newOnes = modelsAddedSince(recordSnap)
+	recordSnap = snapshotModels()
+	for i = 1, math.min(#newOnes, 20) do
+		local m = newOnes[i]
+		local base = anchorPartOf(m)
+		log(string.format("  new[%d] %s parts=%d pos=%s parent=%s looksLikeTower=%s tid=%s",
+			i, tostring(m.Name), #allBaseParts(m), tostring(base and base.Position),
+			tostring(m.Parent and m.Parent.Name), tostring(looksLikeTower(m)),
+			tostring(towerFromModel(m))))
+	end
+	log("新模型数 = " .. #newOnes)
+	return API
+end
+
 function API.ClearLog()
 	for i = #LOG_LINES, 1, -1 do
 		LOG_LINES[i] = nil
@@ -832,26 +913,6 @@ function API.HidePanel()
 end
 
 -- ---------- 记录 / 回放相关 API ----------
-local function snapshotModels()
-	local ids = {}
-	for _, d in ipairs(workspace:GetDescendants()) do
-		if d:IsA("Model") then
-			ids[d] = true
-		end
-	end
-	return ids
-end
-
-local function modelsAddedSince(snap)
-	local out = {}
-	for _, d in ipairs(workspace:GetDescendants()) do
-		if d:IsA("Model") and not snap[d] then
-			table.insert(out, d)
-		end
-	end
-	return out
-end
-
 -- 扫描新出现的模型：先用名字/属性，再兜底（要有按钮选塔上下文 + 落在地面 + 不会动）
 local function scanNewModels()
 	if not recordSnap then
@@ -862,6 +923,10 @@ local function scanNewModels()
 	if #newModels == 0 then
 		return
 	end
+	-- 简单粗暴的做法：记录窗口内出现的每个新模型，都记一条"候选"
+	-- （日志会写明原因），这样你能在面板里直接看到到底抓到了什么东西
+	local now = os.clock()
+	local inWindow = (now - manualActivateAt) <= MANUAL_WINDOW
 	for _, m in ipairs(newModels) do
 		if placedSeen[m] then
 			continue
@@ -869,12 +934,16 @@ local function scanNewModels()
 		local tid = towerFromModel(m)
 		if tid then
 			registerTowerModel(m, tid)
-		elseif (os.clock() - manualActivateAt) <= MANUAL_WINDOW then
+		else
 			local base = anchorPartOf(m)
-			if base and looksLikeTower(m) then
-				-- 再验一次不会动（小怪会被筛掉）
+			local parts = allBaseParts(m)
+			log(string.format("新模型: %s parts=%d pos=%s inWindow=%s",
+				tostring(m.Name), #parts, tostring(base and base.Position), tostring(inWindow)))
+			if inWindow and base and looksLikeTower(m) then
 				if isMoving(m, base) == false then
 					registerTowerModel(m, lastTowerKey or 1)
+				else
+					log("  → 会动，判定为小怪，忽略")
 				end
 			end
 		end
