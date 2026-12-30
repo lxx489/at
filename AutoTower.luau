@@ -342,6 +342,55 @@ local function mouseClick(x, y)
 	vimCall("SendMouseButtonEvent", x, y, 0, false, game, 0)
 end
 
+-- 屏幕坐标 → 世界坐标（射线到地面/塔），用来判断"我刚点的这儿是什么模型"
+local function raycastAt(x, y)
+	local cam = workspace.CurrentCamera
+	if not cam then
+		return nil
+	end
+	local unitRay = cam:ScreenPointToRay(x, y)
+	if not unitRay then
+		return nil
+	end
+	local params = RaycastParams.new()
+	params.FilterType = Enum.RaycastFilterType.Exclude
+	params.FilterDescendantsInstances = {}
+	local ok, hit = pcall(function()
+		return workspace:Raycast(unitRay.Origin, unitRay.Direction * 500, params)
+	end)
+	if ok then
+		return hit
+	end
+	return nil
+end
+
+-- 找出点击点附近、可能是"塔"的模型（不含带 Humanoid 的敌人）
+local function nearTowerModelsAt(sp)
+	local hit = raycastAt(sp.X, sp.Y)
+	if not hit then
+		return nil
+	end
+	local hitPart = hit.Instance
+	local baseModel = hitPart:IsA("Model") and hitPart or hitPart:FindFirstAncestorOfClass("Model")
+	local pos = hit.Position
+	local candidates = {}
+	if baseModel then
+		table.insert(candidates, baseModel)
+	end
+	-- 也把点击点附近（略上方）的模型收进来：塔通常就是这个模型
+	local params = RaycastParams.new()
+	params.FilterType = Enum.RaycastFilterType.Exclude
+	params.FilterDescendantsInstances = {}
+	local up = workspace:Raycast(pos + Vector3.new(0, 30, 0), Vector3.new(0, -30, 0), params)
+	if up and up.Instance then
+		local m2 = up.Instance:IsA("Model") and up.Instance or up.Instance:FindFirstAncestorOfClass("Model")
+		if m2 and m2 ~= baseModel then
+			table.insert(candidates, m2)
+		end
+	end
+	return candidates
+end
+
 -- ============================ 记录 / 回放 ============================
 local RECORDED = {}
 local recording = false
@@ -495,6 +544,10 @@ local manualActivateAt = 0
 -- （真正比较时把阈值按 os.clock 差值写成 200，见 isMyJustPlacedTower）
 local MANUAL_WINDOW = 200
 
+-- 最近一次"点场景"的位置与时间：放塔后点地面，用来判断"刚点的这里有没有塔"
+local lastClickAt = nil
+local lastClickTime = 0
+
 local function markManualActivate()
 	manualActivateAt = os.clock()
 end
@@ -597,14 +650,35 @@ local function bindRecordInputs()
 	end)
 	table.insert(recordConns, kc)
 
-	-- 触摸/鼠标点击：只有点在"选塔按钮"上才算放塔（普通点地面不会误判）
+	-- 触摸/鼠标点击：点在"选塔按钮"上 → 进入手动窗口；
+	-- 点在场景上 → 记下"点击位置"，等塔出现后拿它来对位置
 	local tc
 	tc = ui.InputBegan:Connect(function(input)
 		if input.UserInputType == Enum.UserInputType.MouseButton1
 			or input.UserInputType == Enum.UserInputType.Touch then
 			local sp = ui:GetMouseLocation()
-			if sp and isTowerButtonAt(sp.X, sp.Y) then
-				markManualActivate()
+			if sp then
+				if isTowerButtonAt(sp.X, sp.Y) then
+					markManualActivate()
+				else
+					-- 记下点击位置（可以是塔位）；如果 soon 有模型出现在这附近就认它是塔
+					lastClickAt = sp
+					lastClickTime = os.clock()
+					-- 也尝试立刻从点击点识别已有的塔模型（有些游戏是复用场景模型）
+					local okc, cands = pcall(function()
+						return nearTowerModelsAt(sp)
+					end)
+					if okc and cands then
+						for _, m in ipairs(cands) do
+							if not placedSeen[m] and not m:FindFirstChildWhichIsA("Humanoid") then
+								-- 只认"看起来像塔"或名字带塔种的
+								if towerFromModel(m) ~= nil or looksLikeTower(m) then
+									registerTowerModel(m, lastTowerKey or towerFromModel(m) or 1)
+								end
+							end
+						end
+					end
+				end
 			end
 		end
 	end)
@@ -731,6 +805,22 @@ local function placeOnce(job)
 	end
 	mouseClick(sp2.X, sp2.Y)
 	sleep(CONFIG.WaitAfterClick)
+
+	-- 如果是"记录 + 放塔"同时进行：把这次放置的位置也记下来（从点击点反查模型）
+	if recording then
+		lastClickAt = sp2
+		lastClickTime = os.clock()
+		local cands = nearTowerModelsAt(sp2)
+		if cands then
+			for _, m in ipairs(cands) do
+				if not placedSeen[m] and not m:FindFirstChildWhichIsA("Humanoid") then
+					if towerFromModel(m) ~= nil or looksLikeTower(m) then
+						registerTowerModel(m, towerKey)
+					end
+				end
+			end
+		end
+	end
 
 	mouseMove(original.X, original.Y)
 	return true, "ok"
