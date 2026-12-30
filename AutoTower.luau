@@ -75,10 +75,10 @@ local TOWER_ALIASES = {
 }
 
 local TOWER_HINTS = {
-	{ word = "Gatling", id = 1 }, { word = "gatling", id = 1 },
-	{ word = "Cannon", id = 2 }, { word = "cannon", id = 2 },
-	{ word = "Frost", id = 3 }, { word = "frost", id = 3 },
-	{ word = "Tesla", id = 4 }, { word = "tesla", id = 4 },
+	{ word = "Gatling", id = 1 }, { word = "gatling", id = 1 }, { word = "加特林", id = 1 },
+	{ word = "Cannon", id = 2 }, { word = "cannon", id = 2 }, { word = "榴弹炮", id = 2 },
+	{ word = "Frost", id = 3 }, { word = "frost", id = 3 }, { word = "冰霜", id = 3 },
+	{ word = "Tesla", id = 4 }, { word = "tesla", id = 4 }, { word = "电磁", id = 4 },
 }
 
 local Players = game:GetService("Players")
@@ -89,7 +89,7 @@ local LocalPlayer = Players.LocalPlayer
 local vim = VirtualInputManager
 local ui = UserInputService
 
-local LOG_MAX = 6          -- 面板日志区保留最近几条
+local LOG_MAX = 8          -- 面板日志区保留最近几条
 local LOG_LINES = {}       -- 最近的日志（也供 JobMgr.GetLog() 读取）
 local GUI_REF = nil        -- 由 buildPanel 填充：{ gui, setMinimized, refreshLog }
 
@@ -317,6 +317,7 @@ local RECORDED = {}
 local recording = false
 local recordConns = {}
 local placedSeen = {}
+local lastTowerKey = nil -- 最近一次"选塔"用的塔种（按键/按钮），兜底识别用
 
 local function addRecorded(tower, pos)
 	if not tower or not pos then
@@ -352,12 +353,89 @@ local function scanTowerModels()
 	return found
 end
 
+-- 某个 Model 底下所有的 BasePart（用来找一个合理的落点）
+local function allBaseParts(m)
+	local out = {}
+	for _, d in ipairs(m:GetDescendants()) do
+		if d:IsA("BasePart") then
+			table.insert(out, d)
+		end
+	end
+	return out
+end
+
+-- 找锚点：优先 PrimaryPart，否则取第一个 BasePart
+local function anchorPartOf(m)
+	if not m then
+		return nil
+	end
+	local p = m.PrimaryPart
+	if p then
+		return p
+	end
+	local parts = allBaseParts(m)
+	return parts[1]
+end
+
+-- 启发式：这个 Model 看起来像不像一座塔。
+-- 游戏里的塔模型未必叫 Gatling/Cannon，所以按"靠近地面 + 形状"来判断。
+local function looksLikeTower(m)
+	if not m or placedSeen[m] then
+		return false
+	end
+	local parts = allBaseParts(m)
+	if #parts == 0 then
+		return false
+	end
+	local minY, maxY = math.huge, -math.huge
+	local sumX, sumZ, n = 0, 0, 0
+	for _, p in ipairs(parts) do
+		local q = p.Position
+		if q.Y < minY then minY = q.Y end
+		if q.Y > maxY then maxY = q.Y end
+		sumX = sumX + q.X
+		sumZ = sumZ + q.Z
+		n = n + 1
+	end
+	local cx, cz = sumX / n, sumZ / n
+	-- 太高的东西不是塔（树、灯柱、建筑）
+	if (maxY - minY) > 30 then
+		return false
+	end
+	-- 必须是落在地面上的：从中心往下打一条射线，能打到地面就说明这是个"立在地上"的东西
+	local ground = groundPoint(Vector3.new(cx, minY, cz))
+	if not ground then
+		return false
+	end
+	if math.abs(ground.Y - minY) > 6 then
+		return false
+	end
+	return true
+end
+
+local function registerTowerModel(m, tid)
+	if not m or placedSeen[m] then
+		return
+	end
+	local base = anchorPartOf(m)
+	if not base then
+		return
+	end
+	placedSeen[m] = true
+	local finalTid = tid or towerFromModel(m) or 1
+	if addRecorded(finalTid, base.Position) then
+		log(string.format("记录到 tower=%d @ (%0.1f, %0.1f, %0.1f) [%s]",
+			finalTid, base.Position.X, base.Position.Y, base.Position.Z, tostring(m.Name)))
+	end
+end
+
 local function startRecord()
 	if recording then
 		return
 	end
 	recording = true
 
+	-- 1) 明确带塔种信息的模型：直接记
 	local conn = workspace.DescendantAdded:Connect(function(inst)
 		if not recording then
 			return
@@ -366,22 +444,46 @@ local function startRecord()
 		if not m or placedSeen[m] then
 			return
 		end
-		task.wait(0.1)
+		task.wait(0.15)
 		if not m.Parent then
 			return
 		end
 		local tid = towerFromModel(m)
-		if not tid then
-			return
-		end
-		local base = m.PrimaryPart or m:FindFirstChildWhichIsA("BasePart")
-		if base and addRecorded(tid, base.Position) then
-			placedSeen[m] = true
-			log(string.format("记录到 tower=%d @ (%0.1f, %0.1f, %0.1f)", tid, base.Position.X, base.Position.Y, base.Position.Z))
+		if tid then
+			registerTowerModel(m, tid)
 		end
 	end)
 	table.insert(recordConns, conn)
 
+	-- 2) 兜底：名字里没有塔种的，按"新出现、落在地上、不太高的 Model"来认
+	local conn2 = workspace.DescendantAdded:Connect(function(inst)
+		if not recording then
+			return
+		end
+		-- 模型常常是"先建 Frame 再加零件"，所以得把 inst 的祖先/后代都看看
+		local roots = {}
+		local m = inst:IsA("Model") and inst or inst:FindFirstAncestorOfClass("Model")
+		if m then
+			table.insert(roots, m)
+		end
+		if inst:IsA("Model") then
+			table.insert(roots, inst)
+		end
+		for _, root in ipairs(roots) do
+			if not placedSeen[root] then
+				task.wait(0.35) -- 等模型放稳
+				if root.Parent and not placedSeen[root] then
+					if towerFromModel(root) == nil and looksLikeTower(root) then
+						-- 用之前"按了哪个键"的上下文来定塔种；没有就记成 1
+						registerTowerModel(root, lastTowerKey or 1)
+					end
+				end
+			end
+		end
+	end)
+	table.insert(recordConns, conn2)
+
+	-- 3) 扫描已经存在的塔
 	for _, t in ipairs(scanTowerModels()) do
 		placedSeen[t.model] = true
 		addRecorded(t.tower, t.pos)
@@ -448,12 +550,16 @@ local function placeOnce(job)
 		local okBtn, btnErr = tapTowerButton(towerKey, Enum.KeyCode[tostring(towerKey)])
 		if okBtn then
 			okKey = true
+			lastTowerKey = towerKey
 		elseif btnErr then
 			errKey = btnErr
 		end
 	end
 	if not okKey then
 		okKey, errKey = sendKey(Enum.KeyCode[tostring(towerKey)])
+		if okKey then
+			lastTowerKey = towerKey
+		end
 	end
 	if not okKey then
 		mouseMove(original.X, original.Y)
@@ -749,8 +855,8 @@ local function buildPanel()
 
 	local frame = Instance.new("Frame")
 	frame.Name = "Main"
-	frame.Size = UDim2.new(0, 280, 0, 250)
-	frame.Position = UDim2.new(1, -300, 0, 20)
+	frame.Size = UDim2.new(0, 280, 0, 270)
+	frame.Position = UDim2.new(1, -300, 0, 64)
 	frame.BackgroundColor3 = Color3.fromRGB(20, 22, 30)
 	frame.BackgroundTransparency = 0.1
 	frame.BorderSizePixel = 0
@@ -770,8 +876,8 @@ local function buildPanel()
 	-- 日志区（放在面板下方，跟着缩小/关闭一起走）
 	local logBox = Instance.new("TextBox")
 	logBox.Name = "Log"
-	logBox.Size = UDim2.new(0, 262, 0, 78)
-	logBox.Position = UDim2.new(0, 10, 1, -158)
+	logBox.Size = UDim2.new(0, 262, 0, 96)
+	logBox.Position = UDim2.new(0, 10, 1, -100)
 	logBox.BackgroundColor3 = Color3.fromRGB(10, 12, 18)
 	logBox.BackgroundTransparency = 0.15
 	logBox.BorderSizePixel = 0
@@ -789,7 +895,12 @@ local function buildPanel()
 	logBox.Parent = frame
 
 	local function renderLog()
-		logBox.Text = table.concat(LOG_LINES, "\n")
+		-- 从上往下排，旧的在上面；保留最近 LOG_MAX 条
+		local lines = {}
+		for i = 1, #LOG_LINES do
+			lines[i] = tostring(LOG_LINES[i])
+		end
+		logBox.Text = table.concat(lines, "\n")
 	end
 
 	-- 右上角：缩小（收起成小按钮）/ 关闭（停止并隐藏面板）
@@ -901,7 +1012,7 @@ local function buildPanel()
 
 	local info = Instance.new("TextLabel")
 	info.Size = UDim2.new(1, -24, 0, 20)
-	info.Position = UDim2.new(0, 12, 1, -78)
+	info.Position = UDim2.new(0, 12, 0, 182)
 	info.BackgroundTransparency = 1
 	info.Text = string.format("队列 %d 个 · 记录 %d 个", #(CONFIG.Jobs or {}), #RECORDED)
 	info.TextColor3 = Color3.fromRGB(180, 180, 190)
