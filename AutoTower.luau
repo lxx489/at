@@ -289,6 +289,35 @@ local function tapTowerButton(towerKey, code)
 	return true, btn
 end
 
+-- 某屏幕坐标是不是落在某个"选塔按钮"上（用于判断手动操作是不是在选塔）
+local function isTowerButtonAt(x, y)
+	local guis = {
+		(LocalPlayer and LocalPlayer:FindFirstChild("PlayerGui")) or nil,
+		game:GetService("StarterGui"),
+	}
+	for _, gui in ipairs(guis) do
+		if gui and gui.GetGuiObjectsAtPosition then
+			local ok, objs = pcall(function() return gui:GetGuiObjectsAtPosition(x, y) end)
+			if ok and objs then
+				for _, obj in ipairs(objs) do
+					local isBtn = false
+					pcall(function() isBtn = obj:IsA("GuiButton") end)
+					if isBtn then
+						local text = tostring(obj.Name)
+						pcall(function() text = text .. " " .. tostring(obj.Text) end)
+						for alias in pairs(TOWER_ALIASES) do
+							if string.find(text, alias, 1, true) then
+								return true
+							end
+						end
+					end
+				end
+			end
+		end
+	end
+	return false
+end
+
 local function sendKey(code)
 	local ok, err = vimCall("SendKeyEvent", true, code, false, game)
 	if not ok then
@@ -318,6 +347,7 @@ local recording = false
 local recordConns = {}
 local placedSeen = {}
 local lastTowerKey = nil -- 最近一次"选塔"用的塔种（按键/按钮），兜底识别用
+local recordSnap = nil    -- 记录开始时的 workspace 模型快照
 
 local function addRecorded(tower, pos)
 	if not tower or not pos then
@@ -377,6 +407,23 @@ local function anchorPartOf(m)
 	return parts[1]
 end
 
+-- 这个模型过一小会儿会不会自己动（移动的小怪/敌人）
+local function isMoving(m, anchor)
+	if not anchor then
+		return false
+	end
+	local p0 = anchor.Position
+	task.wait(0.8)
+	if not m.Parent then
+		return true
+	end
+	local anchor2 = anchorPartOf(m)
+	if not anchor2 then
+		return true
+	end
+	return (anchor2.Position - p0).Magnitude > 1.5
+end
+
 -- 启发式：这个 Model 看起来像不像一座塔。
 -- 游戏里的塔模型未必叫 Gatling/Cannon，所以按"靠近地面 + 形状"来判断。
 local function looksLikeTower(m)
@@ -410,6 +457,10 @@ local function looksLikeTower(m)
 	if math.abs(ground.Y - minY) > 6 then
 		return false
 	end
+	-- Humanoid = 敌人/NPC，不是塔
+	if m:FindFirstChildWhichIsA("Humanoid") then
+		return false
+	end
 	return true
 end
 
@@ -426,7 +477,48 @@ local function registerTowerModel(m, tid)
 	if addRecorded(finalTid, base.Position) then
 		log(string.format("记录到 tower=%d @ (%0.1f, %0.1f, %0.1f) [%s]",
 			finalTid, base.Position.X, base.Position.Y, base.Position.Z, tostring(m.Name)))
+		if not tid then
+			log(string.format("  ↑ 没认出塔种，默认记成 %d 号（模型名不在识别表里）", finalTid))
+		end
 	end
+end
+
+-- 只在"你刚手动操作过"之后的短时间里才记录新模型，
+-- 避免把地图/刷怪/敌人模型当成塔（小怪的问题就是这里来的）
+local manualActivateAt = 0
+local MANUAL_WINDOW = 2.5 -- 秒：按数字键/点选塔按钮后多久内算"正在放塔"
+
+local function markManualActivate()
+	manualActivateAt = os.clock()
+end
+
+-- 按数字键（或点选塔按钮）时，除了选塔本身，还要让脚本知道你在放塔
+local function bindRecordInputs()
+	-- 键盘：1..4 选塔
+	local kc
+	kc = ui.InputBegan:Connect(function(input)
+		if input.UserInputType == Enum.UserInputType.Keyboard then
+			local k = input.KeyCode
+			if k == Enum.KeyCode.One or k == Enum.KeyCode.Two
+				or k == Enum.KeyCode.Three or k == Enum.KeyCode.Four then
+				markManualActivate()
+			end
+		end
+	end)
+	table.insert(recordConns, kc)
+
+	-- 触摸/鼠标点击：只有点在"选塔按钮"上才算放塔（普通点地面不会误判）
+	local tc
+	tc = ui.InputBegan:Connect(function(input)
+		if input.UserInputType == Enum.UserInputType.MouseButton1
+			or input.UserInputType == Enum.UserInputType.Touch then
+			local sp = ui:GetMouseLocation()
+			if sp and isTowerButtonAt(sp.X, sp.Y) then
+				markManualActivate()
+			end
+		end
+	end)
+	table.insert(recordConns, tc)
 end
 
 local function startRecord()
@@ -434,6 +526,8 @@ local function startRecord()
 		return
 	end
 	recording = true
+	manualActivateAt = 0
+	bindRecordInputs()
 
 	-- 1) 明确带塔种信息的模型：直接记
 	local conn = workspace.DescendantAdded:Connect(function(inst)
@@ -455,39 +549,32 @@ local function startRecord()
 	end)
 	table.insert(recordConns, conn)
 
-	-- 2) 兜底：名字里没有塔种的，按"新出现、落在地上、不太高的 Model"来认
+	-- 2) 兜底：名字里没有塔种的，按"你刚操作过 + 落在地上 + 不太高"来认
 	local conn2 = workspace.DescendantAdded:Connect(function(inst)
 		if not recording then
 			return
 		end
-		-- 模型常常是"先建 Frame 再加零件"，所以得把 inst 的祖先/后代都看看
-		local roots = {}
+		-- 只在你刚按过选塔键/点过按钮的短时间内记录；否则直接忽略（刷出来的小怪不会记）
+		if (os.clock() - manualActivateAt) > MANUAL_WINDOW then
+			return
+		end
 		local m = inst:IsA("Model") and inst or inst:FindFirstAncestorOfClass("Model")
-		if m then
-			table.insert(roots, m)
+		if not m or placedSeen[m] then
+			return
 		end
-		if inst:IsA("Model") then
-			table.insert(roots, inst)
+		task.wait(0.35) -- 等模型放稳
+		if not m.Parent or placedSeen[m] then
+			return
 		end
-		for _, root in ipairs(roots) do
-			if not placedSeen[root] then
-				task.wait(0.35) -- 等模型放稳
-				if root.Parent and not placedSeen[root] then
-					if towerFromModel(root) == nil and looksLikeTower(root) then
-						-- 用之前"按了哪个键"的上下文来定塔种；没有就记成 1
-						registerTowerModel(root, lastTowerKey or 1)
-					end
-				end
+		if towerFromModel(m) == nil and looksLikeTower(m) then
+			-- 再验一次"是不是会动"：小怪走两步就露馅
+			if isMoving(m, anchorPartOf(m)) then
+				return
 			end
+			registerTowerModel(m, lastTowerKey or 1)
 		end
 	end)
 	table.insert(recordConns, conn2)
-
-	-- 3) 扫描已经存在的塔
-	for _, t in ipairs(scanTowerModels()) do
-		placedSeen[t.model] = true
-		addRecorded(t.tower, t.pos)
-	end
 
 	log("开始记录，手动放塔吧。记完调 JobMgr.StopRecord()")
 end
@@ -507,14 +594,15 @@ local function stopRecord()
 	end
 	if (writefile or writefileAsync) and #RECORDED > 0 then
 		pcall(function()
+			-- 只保存位置（x, z）；y 不用存，回放时脚本会自己找地面；塔种不存，回放统一按 x 门
 			local data = {}
 			for i, r in ipairs(RECORDED) do
-				data[i] = { t = r.tower, p = { r.pos.X, r.pos.Y, r.pos.Z } }
+				data[i] = { x = r.pos.X, z = r.pos.Z }
 			end
 			local json = game:GetService("HttpService"):JSONEncode(data)
 			local f = writefile or writefileAsync
 			f(SAVE_KEY, json)
-			log("已保存到 " .. SAVE_KEY)
+			log("已保存 " .. #RECORDED .. " 个位置到 " .. SAVE_KEY)
 		end)
 	end
 end
@@ -744,10 +832,67 @@ function API.HidePanel()
 end
 
 -- ---------- 记录 / 回放相关 API ----------
+local function snapshotModels()
+	local ids = {}
+	for _, d in ipairs(workspace:GetDescendants()) do
+		if d:IsA("Model") then
+			ids[d] = true
+		end
+	end
+	return ids
+end
+
+local function modelsAddedSince(snap)
+	local out = {}
+	for _, d in ipairs(workspace:GetDescendants()) do
+		if d:IsA("Model") and not snap[d] then
+			table.insert(out, d)
+		end
+	end
+	return out
+end
+
+-- 扫描新出现的模型：先用名字/属性，再兜底（要有按钮选塔上下文 + 落在地面 + 不会动）
+local function scanNewModels()
+	if not recordSnap then
+		return
+	end
+	local newModels = modelsAddedSince(recordSnap)
+	recordSnap = snapshotModels()
+	if #newModels == 0 then
+		return
+	end
+	for _, m in ipairs(newModels) do
+		if placedSeen[m] then
+			continue
+		end
+		local tid = towerFromModel(m)
+		if tid then
+			registerTowerModel(m, tid)
+		elseif (os.clock() - manualActivateAt) <= MANUAL_WINDOW then
+			local base = anchorPartOf(m)
+			if base and looksLikeTower(m) then
+				-- 再验一次不会动（小怪会被筛掉）
+				if isMoving(m, base) == false then
+					registerTowerModel(m, lastTowerKey or 1)
+				end
+			end
+		end
+	end
+end
+
 function API.Record()
 	RECORDED = {}
 	placedSeen = {}
+	recordSnap = snapshotModels() -- 记录开始时的模型快照
 	startRecord()
+	-- 兜底轮询：每 0.3 秒扫一遍"新冒出来、还在地上、不会动"的模型
+	task.spawn(function()
+		while recording do
+			task.wait(0.3)
+			scanNewModels()
+		end
+	end)
 	return API
 end
 
@@ -792,12 +937,12 @@ function API.Save()
 	pcall(function()
 		local data = {}
 		for i, r in ipairs(RECORDED) do
-			data[i] = { t = r.tower, p = { r.pos.X, r.pos.Y, r.pos.Z } }
+			data[i] = { x = r.pos.X, z = r.pos.Z } -- 只存位置
 		end
 		local json = game:GetService("HttpService"):JSONEncode(data)
 		local f = writefile or writefileAsync
 		f(SAVE_KEY, json)
-		log(string.format("已保存 %d 个塔位到 %s", #RECORDED, SAVE_KEY))
+		log(string.format("已保存 %d 个位置到 %s", #RECORDED, SAVE_KEY))
 	end)
 	return API
 end
@@ -813,13 +958,17 @@ function API.Load()
 	if ok and typeof(data) == "table" then
 		RECORDED = {}
 		for _, j in ipairs(data) do
-			local p = j.p
-			if typeof(p) == "table" and #p >= 3 and normTower(j.t) then
-				addRecorded(normTower(j.t), Vector3.new(p[1], p[2], p[3]))
+			-- 新格式 { x, z }；老格式 { t, p = {x,y,z} }
+			if typeof(j) == "table" then
+				if typeof(j.x) == "number" and typeof(j.z) == "number" then
+					addRecorded(1, Vector3.new(j.x, 0, j.z))
+				elseif typeof(j.p) == "table" and #j.p >= 3 then
+					addRecorded(normTower(j.t) or 1, Vector3.new(j.p[1], j.p[2], j.p[3]))
+				end
 			end
 		end
 		API.SetJobs(jobsFromRecorded())
-		log(string.format("已读取 %d 个塔位", #RECORDED))
+		log(string.format("已读取 %d 个位置", #RECORDED))
 	else
 		log("读取失败或文件不存在：" .. tostring(SAVE_KEY))
 	end
