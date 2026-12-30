@@ -856,7 +856,7 @@ local function buildPanel()
 	local frame = Instance.new("Frame")
 	frame.Name = "Main"
 	frame.Size = UDim2.new(0, 280, 0, 270)
-	frame.Position = UDim2.new(1, -300, 0, 64)
+	frame.Position = UDim2.new(1, -300, 0, 8)
 	frame.BackgroundColor3 = Color3.fromRGB(20, 22, 30)
 	frame.BackgroundTransparency = 0.1
 	frame.BorderSizePixel = 0
@@ -932,7 +932,7 @@ local function buildPanel()
 	local restoreBtn = Instance.new("TextButton")
 	restoreBtn.Name = "Restore"
 	restoreBtn.Size = UDim2.new(0, 64, 0, 28)
-	restoreBtn.Position = UDim2.new(1, -84, 0, 20)
+	restoreBtn.Position = UDim2.new(1, -84, 0, 6)
 	restoreBtn.BackgroundColor3 = Color3.fromRGB(40, 60, 100)
 	restoreBtn.BackgroundTransparency = 0.1
 	restoreBtn.BorderSizePixel = 0
