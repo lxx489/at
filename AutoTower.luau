@@ -1112,11 +1112,96 @@ function API.Record()
 			scanNewModels()
 		end
 	end)
+	log("提示：如果自动记录不到，放好塔后执行 JobMgr.RecordHere() 直接扫描记录")
 	return API
 end
 
 function API.StopRecord()
 	stopRecord()
+	return API
+end
+
+-- 扫描 workspace 里的"像塔的 Model"细节（调试用，不依赖任何事件）
+function API.ScanAll()
+	local n = 0
+	for _, d in ipairs(workspace:GetDescendants()) do
+		if d:IsA("Model") then
+			local base = anchorPartOf(d)
+			if base then
+				local parts = allBaseParts(d)
+				local tid = towerFromModel(d)
+				local looks = false
+				if not tid then
+					local ok, res = pcall(looksLikeTower, d)
+					looks = ok and res or false
+				end
+				if tid or looks then
+					n = n + 1
+					if n <= 25 then
+						log(string.format("候选[%d] %s parts=%d pos=%s tid=%s looks=%s parent=%s",
+							n, tostring(d.Name), #parts, tostring(base.Position),
+							tostring(tid), tostring(looks),
+							tostring(d.Parent and d.Parent.Name)))
+					end
+				end
+			end
+		end
+	end
+	log("ScanAll 命中 = " .. n)
+	return API
+end
+
+-- 确定性记录：把"当前工作区里像塔的模型"直接记下来（放完塔后手动调用）
+function API.RecordHere()
+	local added = 0
+	for _, t in ipairs(scanTowerModels()) do
+		placedSeen[t.model] = true
+		if addRecorded(t.tower, t.pos) then
+			added = added + 1
+			log(string.format("记录到 tower=%d @ (%0.1f, %0.1f, %0.1f) [%s]",
+				t.tower, t.pos.X, t.pos.Y, t.pos.Z, tostring(t.model.Name)))
+		end
+	end
+	-- 再看"看似是塔但不带塔种信息"的模型
+	for _, d in ipairs(workspace:GetDescendants()) do
+		if d:IsA("Model") and not placedSeen[d] and anchorPartOf(d) then
+			local ok, isTower = pcall(looksLikeTower, d)
+			if ok and isTower then
+				local base = anchorPartOf(d)
+				placedSeen[d] = true
+				if addRecorded(towerFromModel(d) or lastTowerKey or 1, base.Position) then
+					added = added + 1
+					log(string.format("记录到（兜底）tower=1 @ (%0.1f, %0.1f, %0.1f) [%s]",
+						base.Position.X, base.Position.Y, base.Position.Z, tostring(d.Name)))
+				end
+			end
+		end
+	end
+	log(string.format("RecordHere 完成，本次新增 %d 个，累计 %d 个", added, #RECORDED))
+	return API
+end
+
+-- 记录某个世界坐标（手动提供位置，或来自点击地面）
+function API.RecordAt(x, z, tower)
+	if typeof(x) ~= "number" or typeof(z) ~= "number" then
+		log("RecordAt 需要数字坐标：JobMgr.RecordAt(x, z [, tower])")
+		return API
+	end
+	local pos
+	local hit = nil
+	pcall(function()
+		local params = RaycastParams.new()
+		params.FilterType = Enum.RaycastFilterType.Include
+		local map = workspace:FindFirstChild("Map")
+		params.FilterDescendantsInstances = map and { map } or workspace:GetChildren()
+		hit = workspace:Raycast(Vector3.new(x, 50, z), Vector3.new(0, -100, 0), params)
+	end)
+	pos = hit and hit.Position or Vector3.new(x, 0, z)
+	if addRecorded(tower or lastTowerKey or 1, pos) then
+		log(string.format("记录到（手动坐标）@ (%0.1f, %0.1f, %0.1f)", pos.X, pos.Y, pos.Z))
+	else
+		log("该位置已记录，跳过")
+	end
 	return API
 end
 
@@ -1131,7 +1216,7 @@ end
 function API.Replay(autoStart)
 	local jobs = jobsFromRecorded()
 	if #jobs == 0 then
-		log("还没有记录，先 JobMgr.Record() 手动放几座塔")
+		log("还没有记录：先放好塔，再执行 JobMgr.RecordHere() 扫描记录，然后 JobMgr.Replay(true)")
 		return API
 	end
 	API.SetJobs(jobs)
