@@ -1,23 +1,85 @@
 --[[
-	AutoTower.luau  --  指定位置自动放塔（Roblox 客户端 / 注入器脚本）
+  AutoTower.luau v2 -- 记录/回放"在哪些位置放过什么塔"（Roblox 执行器脚本）
 
-	适配：WaveDefense（README 的建造方式）
-	        - 数字键 1..4 选塔（再按一次取消）
-	        - 左键点击地面格子建造，建完自动取消选中
-	        - R 准备阶段提前开战
-	原理：用 VirtualInputManager 注入真实按下/移动/点击，与真人操作等价，
-	      不伪造 RemoteEvent；金币、占格、路径等仍由服务端校验。
+  适配：WaveDefense / 塔防类 —— 数字键 1..4 选塔，左键点地面建造，建完自动取消选中。
 
-	用法（任选其一）
-	  A) 执行器粘贴运行：弹出面板（默认不自动开始），点“开始”。
-	  B) 粘贴后用控制台：JobMgr.Run({ {tower=1,pos={x,y,z}}, ... }, true)
-	  C) 执行器支持 loadstring 时：loadstring(game:HttpGet(".../AutoTower.luau"))(JOBS)
-	  任务格式：{ tower = 1|2|3|4 或 "Gatling"|"Cannon"|"Frost"|"Tesla",
-	             pos = {x, y, z} 地面世界坐标, skip = 可选 }
+  原理：用 VirtualInputManager 注入真实按键 + 鼠标点击，不伪造 RemoteEvent；
+        金币、占格、路径等仍由服务端校验。
 
-	配置：见 CONFIG 表。想改默认行为就改它。
-	tower 键位：1 加特林，2 榴弹炮，3 冰霜塔，4 电磁塔（WaveDefense/Config.luau）。
+  === 两种用法 ===
+
+  A) 记录模式（第一次用先记一遍）
+     JobMgr.Record()                 -- 开始记录
+     ... 手动玩，正常放塔 ...
+     JobMgr.StopRecord()             -- 结束记录，自动打印/存下"塔位清单"
+     JobMgr.Preview()                -- 可选：在控制台看清单
+
+  B) 回放模式（自动在记录过的位置放同样的塔）
+     JobMgr.Replay(true)             -- 用记录下来的清单自动放，true = 立刻开始
+     JobMgr.Stop()                   -- 停止
+
+  === 执行器里最短用法（不用先记录，直接写死坐标） ===
+     JobMgr.Run({
+         { tower = 1, pos = { -85, 0, 11 } },
+         { tower = 2, pos = { -65, 0, 21 } },
+     }, true)
+
+  === 存盘（执行器支持 writefile 时会自动做） ===
+     JobMgr.Save() / JobMgr.Load() / JobMgr.Clear()
+     记录文件：AT_jobs_v1.json（可在 AT_SAVE_KEY 改）
+
+  === 坐标怎么算（WaveDefense 地图） ===
+     世界坐标 = ((col-12)*10, 0, (row-12)*10)，col/row 是 1..23 的格子号。
+
+  === 注意 ===
+     * 记录模式监听 workspace 里新出现的塔模型（名字/属性里带塔种），并扫描现有塔。
+     * 依赖 VirtualInputManager（本地身份 >= 3）。手机版执行器禁用它时，日志会提示。
+     * 面板右上角有 —（缩小成小按钮）和 ×（停止并隐藏，JobMgr.ShowPanel() 可再显示）。
+    * 自动点击会抢鼠标/键盘，运行期间别同时手动操作。
+     * 自动化工具，多数 Roblox 游戏条款禁止第三方注入；请只在本地/私服/自己的项目测试。
 ]]
+
+pcall(function()
+	if getgenv and getgenv().AutoTowerInstance then
+		pcall(function()
+			getgenv().AutoTowerInstance.Stop()
+			getgenv().AutoTowerInstance.Destroy()
+		end)
+		getgenv().AutoTowerInstance = nil
+	end
+end)
+
+-- ============================================================
+-- 用户配置区
+-- ============================================================
+local USER_JOBS = JOBS or {
+	-- 示例（按你的地图改坐标）：
+	-- { tower = 1, pos = { -85, 0, 11 } },
+	-- { tower = 2, pos = { -65, 0, 21 } },
+}
+local USER_AUTO_START = AUTO_START == true
+
+-- ============================================================
+-- 内部常量
+-- ============================================================
+local VERSION = "2.0"
+local CELL = 10
+local SAVE_KEY = AT_SAVE_KEY or "AT_jobs_v1.json"
+
+local TOWER_ALIASES = {
+	["1"] = 1, ["2"] = 2, ["3"] = 3, ["4"] = 4,
+	Gatling = 1, gatling = 1, ["加特林"] = 1,
+	Cannon = 2, cannon = 2, ["榴弹炮"] = 2,
+	Frost = 3, frost = 3, ["冰霜塔"] = 3, ["冰霜"] = 3,
+	Tesla = 4, tesla = 4, ["电磁塔"] = 4, ["电磁"] = 4,
+}
+
+local TOWER_HINTS = {
+	{ word = "Gatling", id = 1 }, { word = "gatling", id = 1 },
+	{ word = "Cannon", id = 2 }, { word = "cannon", id = 2 },
+	{ word = "Frost", id = 3 }, { word = "frost", id = 3 },
+	{ word = "Tesla", id = 4 }, { word = "tesla", id = 4 },
+}
 
 local Players = game:GetService("Players")
 local UserInputService = game:GetService("UserInputService")
@@ -27,30 +89,22 @@ local LocalPlayer = Players.LocalPlayer
 local vim = VirtualInputManager
 local ui = UserInputService
 
-local VERSION = "1.0"
+local LOG_MAX = 6          -- 面板日志区保留最近几条
+local LOG_LINES = {}       -- 最近的日志（也供 JobMgr.GetLog() 读取）
+local GUI_REF = nil        -- 由 buildPanel 填充：{ gui, setMinimized, refreshLog }
 
--- ============================ 配置 ============================
 local CONFIG = {
-	Enabled = false,          -- 是否自动运行（面板“开始”会置 true）
-	AutoStart = false,        -- 加载后是否立即执行 CONFIG.Jobs
-	Loop = true,              -- 放完队列后循环重试
-	Interval = 0.55,          -- 每次尝试间隔（秒）
-	WaitAfterKey = 0.12,      -- 按选塔键后等待进入建造模式的时间
-	WaitAfterClick = 0.18,    -- 点击后等待结算的时间
-	MaxAttempts = 3,          -- 同一位置失败后的重试次数，用尽则本轮跳过
-	UseRKey = false,          -- 是否按 R 提前开战（默认关）
-	RKeyInterval = 5,         -- 两次按 R 的最小间隔（秒）
-	Verbose = true,           -- 是否 print 日志
-	Jobs = {},                -- 任务列表（见文件底部示例）
-}
-
--- 塔种别名
-local TOWER_ALIASES = {
-	["1"] = 1, ["2"] = 2, ["3"] = 3, ["4"] = 4,
-	Gatling = 1, gatling = 1, ["加特林"] = 1,
-	Cannon = 2, cannon = 2, ["榴弹炮"] = 2,
-	Frost = 3, frost = 3, ["冰霜塔"] = 3, ["冰霜"] = 3,
-	Tesla = 4, tesla = 4, ["电磁塔"] = 4, ["电磁"] = 4,
+	Enabled = false,
+	Loop = (AUTO_LOOP ~= false),
+	Interval = AUTO_INTERVAL or 0.55,
+	WaitAfterKey = AUTO_KEY_WAIT or 0.12,
+	WaitAfterClick = AUTO_CLICK_WAIT or 0.18,
+	MaxAttempts = AUTO_MAX_FAIL or 3,
+	UseRKey = AUTO_R_KEY == true,
+	RKeyInterval = 5,
+	UseButton = (AUTO_USE_BUTTON ~= false),
+	Verbose = true,
+	Jobs = {},
 }
 
 local function normTower(tower)
@@ -67,155 +121,7 @@ local function normTower(tower)
 	return nil
 end
 
--- ============================ 记录 / 回放 ============================
-local CELL = 10
-local SAVE_KEY = AT_SAVE_KEY or "AT_jobs_v1.json"
-local log -- 前向声明：记录函数里会用到
-local LOG_MAX = 6
-local LOG_LINES = {}
-local GUI_REF = nil
-
-local RECORDED = {}
-local recording = false
-local recordConns = {}
-local placedSeen = {}
-
-local TOWER_HINTS = {
-	{ word = "Gatling", id = 1 }, { word = "gatling", id = 1 },
-	{ word = "Cannon", id = 2 }, { word = "cannon", id = 2 },
-	{ word = "Frost", id = 3 }, { word = "frost", id = 3 },
-	{ word = "Tesla", id = 4 }, { word = "tesla", id = 4 },
-}
-
-local function snapCell(p)
-	return Vector3.new(math.floor(p.X / CELL + 0.5) * CELL, p.Y, math.floor(p.Z / CELL + 0.5) * CELL)
-end
-
-local function towerFromModel(m)
-	if not m then
-		return nil
-	end
-	for _, attr in ipairs({ "TowerId", "TowerType", "Tower", "Type" }) do
-		local ok, v = pcall(function() return m:GetAttribute(attr) end)
-		if ok and v then
-			local id = normTower(v)
-			if id then
-				return id
-			end
-		end
-	end
-	local name = tostring(m.Name or "")
-	for _, h in ipairs(TOWER_HINTS) do
-		if string.find(name, h.word, 1, true) then
-			return h.id
-		end
-	end
-	return nil
-end
-
-local function addRecorded(tower, pos)
-	local cell = snapCell(pos)
-	for _, rec in ipairs(RECORDED) do
-		if (rec.pos - cell).Magnitude < CELL * 0.5 then
-			if rec.tower == tower then
-				return false
-			end
-			rec.tower = tower
-			return true
-		end
-	end
-	table.insert(RECORDED, { tower = tower, pos = cell })
-	return true
-end
-
-local function scanTowerModels()
-	local found = {}
-	for _, m in ipairs(workspace:GetDescendants()) do
-		if m:IsA("Model") then
-			local tid = towerFromModel(m)
-			if tid then
-				local base = m.PrimaryPart or m:FindFirstChildWhichIsA("BasePart")
-				if base then
-					table.insert(found, { tower = tid, pos = base.Position, model = m })
-				end
-			end
-		end
-	end
-	return found
-end
-
-local function startRecord()
-	if recording then
-		return
-	end
-	recording = true
-	local conn = workspace.DescendantAdded:Connect(function(inst)
-		if not recording then
-			return
-		end
-		local m = inst:IsA("Model") and inst or inst:FindFirstAncestorOfClass("Model")
-		if not m or placedSeen[m] then
-			return
-		end
-		task.wait(0.1)
-		if not m.Parent then
-			return
-		end
-		local tid = towerFromModel(m)
-		if not tid then
-			return
-		end
-		local base = m.PrimaryPart or m:FindFirstChildWhichIsA("BasePart")
-		if base and addRecorded(tid, base.Position) then
-			placedSeen[m] = true
-			log(string.format("记录到 tower=%d @ (%0.1f, %0.1f, %0.1f)", tid, base.Position.X, base.Position.Y, base.Position.Z))
-		end
-	end)
-	table.insert(recordConns, conn)
-	for _, t in ipairs(scanTowerModels()) do
-		placedSeen[t.model] = true
-		addRecorded(t.tower, t.pos)
-	end
-	log("开始记录，手动放塔吧。记完调 JobMgr.StopRecord()")
-end
-
-local function stopRecord()
-	if not recording then
-		return
-	end
-	recording = false
-	for _, c in ipairs(recordConns) do
-		pcall(function() c:Disconnect() end)
-	end
-	recordConns = {}
-	log(string.format("记录结束，共 %d 个塔位", #RECORDED))
-	for i, r in ipairs(RECORDED) do
-		print(string.format("  #%d tower=%d pos={%g, %g, %g}", i, r.tower, r.pos.X, r.pos.Y, r.pos.Z))
-	end
-	if (writefile or writefileAsync) and #RECORDED > 0 then
-		pcall(function()
-			local data = {}
-			for i, r in ipairs(RECORDED) do
-				data[i] = { t = r.tower, p = { r.pos.X, r.pos.Y, r.pos.Z } }
-			end
-			local json = game:GetService("HttpService"):JSONEncode(data)
-			local writer = writefile or writefileAsync
-			writer(SAVE_KEY, json)
-			log("已保存到 " .. SAVE_KEY)
-		end)
-	end
-end
-
-local function jobsFromRecorded()
-	local out = {}
-	for _, r in ipairs(RECORDED) do
-		table.insert(out, { tower = r.tower, pos = { r.pos.X, r.pos.Y, r.pos.Z } })
-	end
-	return out
-end
-
--- ============================ 工具 ============================
-log = function(...)
+local function log(...)
 	local parts = {}
 	for i = 1, select("#", ...) do
 		parts[i] = tostring(select(i, ...))
@@ -224,6 +130,7 @@ log = function(...)
 	if CONFIG.Verbose then
 		print("[AutoTower]", msg)
 	end
+	-- 存到最近日志（面板日志区用）
 	table.insert(LOG_LINES, msg)
 	while #LOG_LINES > LOG_MAX do
 		table.remove(LOG_LINES, 1)
@@ -259,7 +166,6 @@ local function isGuiHit(sp)
 	return objs ~= nil and #objs > 0
 end
 
--- 从给定点向下找地面（优先 Map 文件夹，找不到则用整个 workspace）
 local function groundPoint(pos)
 	local params = RaycastParams.new()
 	params.FilterType = Enum.RaycastFilterType.Include
@@ -272,28 +178,246 @@ local function groundPoint(pos)
 	return nil
 end
 
+local function snapCell(p)
+	return Vector3.new(
+		math.floor(p.X / CELL + 0.5) * CELL,
+		p.Y,
+		math.floor(p.Z / CELL + 0.5) * CELL
+	)
+end
+
+local function towerFromModel(m)
+	if not m then
+		return nil
+	end
+	for _, attr in ipairs({ "TowerId", "TowerType", "Tower", "Type" }) do
+		local ok, v = pcall(function() return m:GetAttribute(attr) end)
+		if ok and v then
+			local id = normTower(v)
+			if id then
+				return id
+			end
+		end
+	end
+	local name = tostring(m.Name or "")
+	for _, h in ipairs(TOWER_HINTS) do
+		if string.find(name, h.word, 1, true) then
+			return h.id
+		end
+	end
+	return nil
+end
+
 -- ============================ 输入注入 ============================
+local function fireSignal(inst, signalName)
+	local sigOk, sig = pcall(function() return inst[signalName] end)
+	if not sigOk or not sig then
+		return false
+	end
+	if type(sig.Fire) == "function" then
+		return (pcall(sig.Fire, sig))
+	end
+	local getConnections = rawget(getfenv and getfenv() or {}, "getconnections") or getconnections
+	if type(getConnections) == "function" then
+		local ok, conns = pcall(getConnections, sig)
+		if ok and type(conns) == "table" then
+			local fired = false
+			for _, c in ipairs(conns) do
+				local fn = c.Fire or (c.Function and function() return c.Function() end)
+				if type(fn) == "function" then
+					pcall(fn)
+					fired = true
+				end
+			end
+			return fired
+		end
+	end
+	return false
+end
+
+local function vimCall(methodName, ...)
+	local fn = vim and vim[methodName]
+	if fn == nil then
+		return false, "VirtualInputManager 没有 " .. methodName
+	end
+	local ok, err = pcall(fn, vim, ...)
+	if not ok then
+		return false, tostring(err)
+	end
+	return true, nil
+end
+
+local function findTowerButton(towerKey, code)
+	local names = {}
+	for alias, k in pairs(TOWER_ALIASES) do
+		if k == towerKey then
+			table.insert(names, alias)
+		end
+	end
+	table.insert(names, tostring(towerKey))
+	table.insert(names, tostring(code):gsub("KeyCode%.", ""))
+
+	local guis = {
+		(LocalPlayer and LocalPlayer:FindFirstChild("PlayerGui")) or nil,
+		game:GetService("StarterGui"),
+	}
+	for _, gui in ipairs(guis) do
+		if gui and gui.GetDescendants then
+			for _, obj in ipairs(gui:GetDescendants()) do
+				if obj:IsA("GuiButton") then
+					local text = tostring(obj.Name) .. " " .. tostring((pcall(function() return obj.Text end) and obj.Text) or "")
+					for _, n in ipairs(names) do
+						if n ~= "" and string.find(text, n, 1, true) then
+							return obj
+						end
+					end
+				end
+			end
+		end
+	end
+	return nil
+end
+
+local function tapTowerButton(towerKey, code)
+	local btn = findTowerButton(towerKey, code)
+	if not btn then
+		return false, nil
+	end
+	if not fireSignal(btn, "Activated") then
+		return false, "按钮不支持 Activated"
+	end
+	return true, btn
+end
+
 local function sendKey(code)
-	vim:SendKeyEvent(true, code, false, game)
+	local ok, err = vimCall("SendKeyEvent", true, code, false, game)
+	if not ok then
+		return false, err
+	end
 	sleep(0.03)
-	vim:SendKeyEvent(false, code, false, game)
+	vimCall("SendKeyEvent", false, code, false, game)
+	return true, nil
 end
 
 local function mouseMove(x, y)
-	vim:SendMouseMoveEvent(x, y, game)
+	vimCall("SendMouseMoveEvent", x, y, game)
 	sleep(0.03)
 end
 
 local function mouseClick(x, y)
-	vim:SendMouseMoveEvent(x, y, game)
+	vimCall("SendMouseMoveEvent", x, y, game)
 	sleep(0.04)
-	-- mouseButton = 0 为左键；layerCollector 传 game
-	vim:SendMouseButtonEvent(x, y, 0, true, game, 1)
+	vimCall("SendMouseButtonEvent", x, y, 0, true, game, 1)
 	sleep(0.05)
-	vim:SendMouseButtonEvent(x, y, 0, false, game, 0)
+	vimCall("SendMouseButtonEvent", x, y, 0, false, game, 0)
 end
 
--- ============================ 核心：放一座塔 ============================
+-- ============================ 记录 / 回放 ============================
+local RECORDED = {}
+local recording = false
+local recordConns = {}
+local placedSeen = {}
+
+local function addRecorded(tower, pos)
+	if not tower or not pos then
+		return false
+	end
+	local cell = snapCell(pos)
+	for _, rec in ipairs(RECORDED) do
+		if (rec.pos - cell).Magnitude < CELL * 0.5 then
+			if rec.tower == tower then
+				return false
+			end
+			rec.tower = tower
+			return true
+		end
+	end
+	table.insert(RECORDED, { tower = tower, pos = cell })
+	return true
+end
+
+local function scanTowerModels()
+	local found = {}
+	for _, m in ipairs(workspace:GetDescendants()) do
+		if m:IsA("Model") then
+			local tid = towerFromModel(m)
+			if tid then
+				local base = m.PrimaryPart or m:FindFirstChildWhichIsA("BasePart")
+				if base then
+					table.insert(found, { tower = tid, pos = base.Position, model = m })
+				end
+			end
+		end
+	end
+	return found
+end
+
+local function startRecord()
+	if recording then
+		return
+	end
+	recording = true
+
+	local conn = workspace.DescendantAdded:Connect(function(inst)
+		if not recording then
+			return
+		end
+		local m = inst:IsA("Model") and inst or inst:FindFirstAncestorOfClass("Model")
+		if not m or placedSeen[m] then
+			return
+		end
+		task.wait(0.1)
+		if not m.Parent then
+			return
+		end
+		local tid = towerFromModel(m)
+		if not tid then
+			return
+		end
+		local base = m.PrimaryPart or m:FindFirstChildWhichIsA("BasePart")
+		if base and addRecorded(tid, base.Position) then
+			placedSeen[m] = true
+			log(string.format("记录到 tower=%d @ (%0.1f, %0.1f, %0.1f)", tid, base.Position.X, base.Position.Y, base.Position.Z))
+		end
+	end)
+	table.insert(recordConns, conn)
+
+	for _, t in ipairs(scanTowerModels()) do
+		placedSeen[t.model] = true
+		addRecorded(t.tower, t.pos)
+	end
+
+	log("开始记录，手动放塔吧。记完调 JobMgr.StopRecord()")
+end
+
+local function stopRecord()
+	if not recording then
+		return
+	end
+	recording = false
+	for _, c in ipairs(recordConns) do
+		pcall(function() c:Disconnect() end)
+	end
+	recordConns = {}
+	log(string.format("记录结束，共 %d 个塔位", #RECORDED))
+	for i, r in ipairs(RECORDED) do
+		print(string.format("  #%d tower=%d pos={%g, %g, %g}", i, r.tower, r.pos.X, r.pos.Y, r.pos.Z))
+	end
+	if (writefile or writefileAsync) and #RECORDED > 0 then
+		pcall(function()
+			local data = {}
+			for i, r in ipairs(RECORDED) do
+				data[i] = { t = r.tower, p = { r.pos.X, r.pos.Y, r.pos.Z } }
+			end
+			local json = game:GetService("HttpService"):JSONEncode(data)
+			local f = writefile or writefileAsync
+			f(SAVE_KEY, json)
+			log("已保存到 " .. SAVE_KEY)
+		end)
+	end
+end
+
+-- ============================ 放一座塔 ============================
 local function placeOnce(job)
 	local towerKey = normTower(job.tower)
 	if not towerKey then
@@ -304,44 +428,78 @@ local function placeOnce(job)
 		return false, "pos 需要 {x, y, z}"
 	end
 	local raw = Vector3.new(posTable[1], posTable[2], posTable[3])
-
-	local ground = groundPoint(raw)
-	local target = ground or raw
+	local target = groundPoint(raw) or raw
 
 	local sp = screenFromWorld(target)
 	if not sp then
 		return false, string.format("位置不在视野内 (%0.1f, %0.1f, %0.1f)", target.X, target.Y, target.Z)
 	end
 
-	-- 记录原光标，避免目标点被 UI 挡住
-	local original = ui:GetMouseLocation()
-	if not original then
-		original = Vector2.new(0, 0)
-	end
+	local original = ui:GetMouseLocation() or Vector2.new(0, 0)
 	mouseMove(sp.X, sp.Y)
 	if isGuiHit(sp) then
 		mouseMove(original.X, original.Y)
 		return false, "目标点被界面遮挡（把镜头移开或关掉面板）"
 	end
 
-	-- 1) 按数字键选塔（再按一次会取消，所以每次只按一次，让建造吃一次选中）
-	sendKey(Enum.KeyCode[tostring(towerKey)])
+	local okKey = false
+	local errKey = nil
+	if CONFIG.UseButton then
+		local okBtn, btnErr = tapTowerButton(towerKey, Enum.KeyCode[tostring(towerKey)])
+		if okBtn then
+			okKey = true
+		elseif btnErr then
+			errKey = btnErr
+		end
+	end
+	if not okKey then
+		okKey, errKey = sendKey(Enum.KeyCode[tostring(towerKey)])
+	end
+	if not okKey then
+		mouseMove(original.X, original.Y)
+		return false, "选塔失败（执行器可能禁用了 VirtualInputManager，且没有可用的选塔按钮）：" .. tostring(errKey)
+	end
 	sleep(CONFIG.WaitAfterKey)
 
-	-- 2) 左键点击地面
 	local sp2 = screenFromWorld(target) or sp
+	if isGuiHit(sp2) then
+		mouseMove(original.X, original.Y)
+		return false, "目标点被界面遮挡（把镜头移开或关掉面板）"
+	end
 	mouseClick(sp2.X, sp2.Y)
 	sleep(CONFIG.WaitAfterClick)
 
-	-- 3) 光标归位
 	mouseMove(original.X, original.Y)
 	return true, "ok"
 end
 
--- ============================ 调度循环 ============================
+-- ============================ 调度 ============================
 local running = false
 local runToken = 0
 local lastRKey = 0
+
+local function normalizeJobs(list)
+	local out = {}
+	for _, j in ipairs(list or {}) do
+		if typeof(j) == "table" and normTower(j.tower) then
+			local p = j.pos
+			if typeof(p) == "table" and #p >= 3 then
+				table.insert(out, { tower = normTower(j.tower), pos = { p[1], p[2], p[3] }, skip = j.skip or false })
+			elseif typeof(p) == "Vector3" then
+				table.insert(out, { tower = normTower(j.tower), pos = { p.X, p.Y, p.Z }, skip = j.skip or false })
+			end
+		end
+	end
+	return out
+end
+
+local function jobsFromRecorded()
+	local out = {}
+	for _, r in ipairs(RECORDED) do
+		table.insert(out, { tower = r.tower, pos = { r.pos.X, r.pos.Y, r.pos.Z } })
+	end
+	return out
+end
 
 local function runQueue()
 	if running then
@@ -362,10 +520,9 @@ local function runQueue()
 				local ok, err = placeOnce(job)
 				if ok then
 					failures[idx] = 0
-					if CONFIG.Loop then
-						idx = (idx % #jobs) + 1
-					else
-						idx = idx + 1
+					idx = CONFIG.Loop and ((idx % #jobs) + 1) or (idx + 1)
+					if idx > #jobs and not CONFIG.Loop then
+						running = false
 					end
 				else
 					failures[idx] = (failures[idx] or 0) + 1
@@ -379,7 +536,6 @@ local function runQueue()
 			else
 				idx = (idx % math.max(#jobs, 1)) + 1
 			end
-
 			if CONFIG.UseRKey and (os.clock() - lastRKey) >= (CONFIG.RKeyInterval or 5) then
 				lastRKey = os.clock()
 				sendKey(Enum.KeyCode.R)
@@ -393,197 +549,13 @@ local function runQueue()
 	return myToken
 end
 
--- ============================ 面板 ============================
-local API -- 前向声明，面板按钮里要用
-local panelGui -- 前向声明：右上角关闭按钮用它隐藏面板
+local API = { Jobs = CONFIG.Jobs }
 
-local function buildPanel()
-	local parent = (gethui and gethui()) or game:GetService("CoreGui")
-	local old = parent:FindFirstChild("AutoTowerGUI")
-	if old then
-		old:Destroy()
-	end
-
-	local gui = Instance.new("ScreenGui")
-	gui.Name = "AutoTowerGUI"
-	gui.ResetOnSpawn = false
-	gui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
-	gui.Parent = parent
-	panelGui = gui
-
-	local frame = Instance.new("Frame")
-	frame.Name = "Main"
-	frame.Size = UDim2.new(0, 280, 0, 250)
-	frame.Position = UDim2.new(1, -280, 0, 20)
-	frame.BackgroundColor3 = Color3.fromRGB(20, 22, 30)
-	frame.BackgroundTransparency = 0.1
-	frame.BorderSizePixel = 0
-	frame.Parent = gui
-
-	local title = Instance.new("TextLabel")
-	title.Size = UDim2.new(1, -76, 0, 26)
-	title.Position = UDim2.new(0, 8, 0, 2)
-	title.BackgroundTransparency = 1
-	title.Text = "AutoTower v" .. VERSION
-	title.TextColor3 = Color3.fromRGB(90, 200, 255)
-	title.Font = Enum.Font.GothamBold
-	title.TextSize = 16
-	title.TextXAlignment = Enum.TextXAlignment.Left
-	title.Parent = frame
-
-	local logBox = Instance.new("TextBox")
-	logBox.Name = "Log"
-	logBox.Size = UDim2.new(0, 262, 0, 78)
-	logBox.Position = UDim2.new(0, 10, 1, -158)
-	logBox.BackgroundColor3 = Color3.fromRGB(10, 12, 18)
-	logBox.BackgroundTransparency = 0.15
-	logBox.BorderSizePixel = 0
-	logBox.Text = ""
-	logBox.PlaceholderText = "(日志会出现在这里)"
-	logBox.TextColor3 = Color3.fromRGB(190, 200, 215)
-	logBox.Font = Enum.Font.Code
-	logBox.TextSize = 11
-	logBox.TextXAlignment = Enum.TextXAlignment.Left
-	logBox.TextYAlignment = Enum.TextYAlignment.Top
-	logBox.TextWrapped = true
-	logBox.ClearTextOnFocus = false
-	logBox.TextEditable = false
-	logBox.Selectable = true
-	logBox.Parent = frame
-
-	local function renderLog()
-		logBox.Text = table.concat(LOG_LINES, "\n")
-	end
-
-	local miniBtn = Instance.new("TextButton")
-	miniBtn.Name = "Minimize"
-	miniBtn.Size = UDim2.new(0, 26, 0, 24)
-	miniBtn.Position = UDim2.new(1, -58, 0, 2)
-	miniBtn.BackgroundColor3 = Color3.fromRGB(50, 60, 90)
-	miniBtn.BorderSizePixel = 0
-	miniBtn.Text = "—"
-	miniBtn.TextColor3 = Color3.new(1, 1, 1)
-	miniBtn.Font = Enum.Font.GothamBold
-	miniBtn.TextSize = 16
-	miniBtn.Parent = frame
-
-	local closeBtn = Instance.new("TextButton")
-	closeBtn.Name = "Close"
-	closeBtn.Size = UDim2.new(0, 26, 0, 24)
-	closeBtn.Position = UDim2.new(1, -28, 0, 2)
-	closeBtn.BackgroundColor3 = Color3.fromRGB(150, 50, 50)
-	closeBtn.BorderSizePixel = 0
-	closeBtn.Text = "×"
-	closeBtn.TextColor3 = Color3.new(1, 1, 1)
-	closeBtn.Font = Enum.Font.GothamBold
-	closeBtn.TextSize = 18
-	closeBtn.Parent = frame
-
-	local restoreBtn = Instance.new("TextButton")
-	restoreBtn.Name = "Restore"
-	restoreBtn.Size = UDim2.new(0, 64, 0, 28)
-	restoreBtn.Position = UDim2.new(1, -84, 0, 20)
-	restoreBtn.BackgroundColor3 = Color3.fromRGB(40, 60, 100)
-	restoreBtn.BorderSizePixel = 0
-	restoreBtn.Text = "AutoTower"
-	restoreBtn.TextColor3 = Color3.fromRGB(190, 220, 255)
-	restoreBtn.Font = Enum.Font.GothamBold
-	restoreBtn.TextSize = 10
-	restoreBtn.Visible = false
-	restoreBtn.Parent = gui
-
-	local minimized = false
-	local function setMinimized(v)
-		minimized = v
-		frame.Visible = not v
-		restoreBtn.Visible = v
-	end
-	miniBtn.MouseButton1Click:Connect(function()
-		setMinimized(not minimized)
-	end)
-	restoreBtn.MouseButton1Click:Connect(function()
-		setMinimized(false)
-	end)
-	closeBtn.MouseButton1Click:Connect(function()
-		API.Stop()
-		API.StopRecord()
-		gui.Enabled = false
-		log("面板已关闭（执行 JobMgr.ShowPanel() 可重新显示）")
-	end)
-
-	GUI_REF = { gui = gui, setMinimized = setMinimized, refreshLog = renderLog }
-	renderLog()
-
-	local function makeButton(text, y, x, color, onClick)
-		local b = Instance.new("TextButton")
-		b.Size = UDim2.new(0, 124, 0, 34)
-		b.Position = UDim2.new(0, x, 0, y)
-		b.BackgroundColor3 = color
-		b.BorderSizePixel = 0
-		b.Text = text
-		b.TextColor3 = Color3.new(1, 1, 1)
-		b.Font = Enum.Font.GothamBold
-		b.TextSize = 14
-		b.MouseButton1Click:Connect(onClick)
-		b.Parent = frame
-		return b
-	end
-
-	makeButton("开始回放", 40, 12, Color3.fromRGB(40, 140, 90), function()
-		API.Replay(true)
-		title.Text = "AutoTower v" .. VERSION .. " · 回放中"
-	end)
-
-	makeButton("停止", 40, 132, Color3.fromRGB(150, 50, 50), function()
-		API.Stop()
-		API.StopRecord()
-		title.Text = "AutoTower v" .. VERSION .. " · 已停止"
-	end)
-
-	makeButton("开始记录", 86, 12, Color3.fromRGB(60, 60, 160), function()
-		if not recording then
-			API.Record()
-			title.Text = "AutoTower v" .. VERSION .. " · 记录中"
-		else
-			API.StopRecord()
-			title.Text = "AutoTower v" .. VERSION .. " · 已记录 " .. #RECORDED .. " 个"
-		end
-	end)
-
-	makeButton("回放记录", 86, 132, Color3.fromRGB(120, 90, 40), function()
-		API.Replay(true)
-	end)
-
-	local info = Instance.new("TextLabel")
-	info.Size = UDim2.new(1, -24, 0, 20)
-	info.Position = UDim2.new(0, 12, 1, -78)
-	info.BackgroundTransparency = 1
-	info.Text = string.format("队列 %d 个", #(CONFIG.Jobs or {}))
-	info.TextColor3 = Color3.fromRGB(180, 180, 190)
-	info.Font = Enum.Font.Gotham
-	info.TextSize = 12
-	info.TextXAlignment = Enum.TextXAlignment.Left
-	info.Parent = frame
-
-	return gui
+function API.SetJobs(list)
+	CONFIG.Jobs = normalizeJobs(list)
+	API.Jobs = CONFIG.Jobs
+	return API
 end
-
--- ============================ 对外接口 ============================
-local function normalizeJobs(list)
-	local out = {}
-	for _, j in ipairs(list or {}) do
-		if typeof(j) == "table" and normTower(j.tower) then
-			table.insert(out, {
-				tower = normTower(j.tower),
-				pos = j.pos,
-				skip = j.skip or false,
-			})
-		end
-	end
-	return out
-end
-
-API = {}
 
 function API.SetConfig(overrides)
 	for k, v in pairs(overrides or {}) do
@@ -592,15 +564,11 @@ function API.SetConfig(overrides)
 	return API
 end
 
--- 设置任务并（可选）开始；默认不等 JobMgr.Run(..., true) 就自动开始
 function API.Run(jobs, autoStart)
 	if jobs then
-		CONFIG.Jobs = normalizeJobs(jobs)
+		API.SetJobs(jobs)
 	end
-	CONFIG.Enabled = (autoStart ~= false)
-	if CONFIG.Enabled and not running then
-		task.spawn(runQueue)
-	end
+	API.Start()
 	log("任务数 =", #(CONFIG.Jobs or {}))
 	return API
 end
@@ -626,6 +594,50 @@ function API.IsRunning()
 	return running
 end
 
+function API.AddJobs(list)
+	for _, j in ipairs(list or {}) do
+		local p = j.pos
+		if typeof(j) == "table" and normTower(j.tower) and typeof(p) == "table" and #p >= 3 then
+			table.insert(CONFIG.Jobs, { tower = normTower(j.tower), pos = { p[1], p[2], p[3] }, skip = j.skip or false })
+		end
+	end
+	return API
+end
+
+-- 面板显示/隐藏（右上角关闭按钮或手动调用）
+function API.GetLog()
+	local out = {}
+	for i, line in ipairs(LOG_LINES) do
+		out[i] = line
+	end
+	return out
+end
+
+function API.ClearLog()
+	for i = #LOG_LINES, 1, -1 do
+		LOG_LINES[i] = nil
+	end
+	if GUI_REF and GUI_REF.refreshLog then
+		GUI_REF.refreshLog()
+	end
+	return API
+end
+
+function API.ShowPanel()
+	if GUI_REF and GUI_REF.gui then
+		GUI_REF.gui.Enabled = true
+	end
+	return API
+end
+
+function API.HidePanel()
+	if GUI_REF and GUI_REF.gui then
+		GUI_REF.gui.Enabled = false
+	end
+	return API
+end
+
+-- ---------- 记录 / 回放相关 API ----------
 function API.Record()
 	RECORDED = {}
 	placedSeen = {}
@@ -653,45 +665,16 @@ function API.Replay(autoStart)
 		return API
 	end
 	API.SetJobs(jobs)
-	API.Start()
+	if autoStart ~= false then
+		API.Start()
+	end
 	log(string.format("回放 %d 个记录塔位", #jobs))
-	return API
-end
-
-function API.GetLog()
-	local out = {}
-	for i, line in ipairs(LOG_LINES) do
-		out[i] = line
-	end
-	return out
-end
-
-function API.ClearLog()
-	for i = #LOG_LINES, 1, -1 do
-		LOG_LINES[i] = nil
-	end
-	if GUI_REF and GUI_REF.refreshLog then
-		GUI_REF.refreshLog()
-	end
-	return API
-end
-
-function API.ShowPanel()
-	if panelGui then
-		panelGui.Enabled = true
-	end
-	return API
-end
-
-function API.HidePanel()
-	if panelGui then
-		panelGui.Enabled = false
-	end
 	return API
 end
 
 function API.Clear()
 	RECORDED = {}
+	log("记录已清空")
 	return API
 end
 
@@ -706,8 +689,8 @@ function API.Save()
 			data[i] = { t = r.tower, p = { r.pos.X, r.pos.Y, r.pos.Z } }
 		end
 		local json = game:GetService("HttpService"):JSONEncode(data)
-		local writer = writefile or writefileAsync
-		writer(SAVE_KEY, json)
+		local f = writefile or writefileAsync
+		f(SAVE_KEY, json)
 		log(string.format("已保存 %d 个塔位到 %s", #RECORDED, SAVE_KEY))
 	end)
 	return API
@@ -737,22 +720,209 @@ function API.Load()
 	return API
 end
 
-function API.AddJobs(list)
-	for _, j in ipairs(list or {}) do
-		if typeof(j) == "table" and normTower(j.tower) then
-			table.insert(CONFIG.Jobs, { tower = normTower(j.tower), pos = j.pos, skip = j.skip or false })
-		end
+function API.Preview()
+	print(string.format("[AutoTower] 已记录 %d 个塔位：", #RECORDED))
+	for i, r in ipairs(RECORDED) do
+		print(string.format("  #%d tower=%d pos={%g, %g, %g}", i, r.tower, r.pos.X, r.pos.Y, r.pos.Z))
 	end
 	return API
 end
 
 API.Version = VERSION
 
--- 兼容旧式访问：全局 JobMgr
+-- ============================================================
+-- 面板
+-- ============================================================
+
+local function buildPanel()
+	local parent = (gethui and gethui()) or game:GetService("CoreGui")
+	local old = parent:FindFirstChild("AutoTowerGUI")
+	if old then
+		old:Destroy()
+	end
+
+	local gui = Instance.new("ScreenGui")
+	gui.Name = "AutoTowerGUI"
+	gui.ResetOnSpawn = false
+	gui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+	gui.Parent = parent
+
+	local frame = Instance.new("Frame")
+	frame.Name = "Main"
+	frame.Size = UDim2.new(0, 280, 0, 250)
+	frame.Position = UDim2.new(1, -300, 0, 20)
+	frame.BackgroundColor3 = Color3.fromRGB(20, 22, 30)
+	frame.BackgroundTransparency = 0.1
+	frame.BorderSizePixel = 0
+	frame.Parent = gui
+
+	local title = Instance.new("TextLabel")
+	title.Size = UDim2.new(1, -76, 0, 26)
+	title.Position = UDim2.new(0, 8, 0, 2)
+	title.BackgroundTransparency = 1
+	title.Text = "AutoTower v" .. VERSION
+	title.TextColor3 = Color3.fromRGB(90, 200, 255)
+	title.Font = Enum.Font.GothamBold
+	title.TextSize = 16
+	title.TextXAlignment = Enum.TextXAlignment.Left
+	title.Parent = frame
+
+	-- 日志区（放在面板下方，跟着缩小/关闭一起走）
+	local logBox = Instance.new("TextBox")
+	logBox.Name = "Log"
+	logBox.Size = UDim2.new(0, 262, 0, 78)
+	logBox.Position = UDim2.new(0, 10, 1, -158)
+	logBox.BackgroundColor3 = Color3.fromRGB(10, 12, 18)
+	logBox.BackgroundTransparency = 0.15
+	logBox.BorderSizePixel = 0
+	logBox.Text = ""
+	logBox.PlaceholderText = "(日志会出现在这里)"
+	logBox.TextColor3 = Color3.fromRGB(190, 200, 215)
+	logBox.Font = Enum.Font.Code
+	logBox.TextSize = 11
+	logBox.TextXAlignment = Enum.TextXAlignment.Left
+	logBox.TextYAlignment = Enum.TextYAlignment.Top
+	logBox.TextWrapped = true
+	logBox.ClearTextOnFocus = false
+	logBox.TextEditable = false
+	logBox.Selectable = true
+	logBox.Parent = frame
+
+	local function renderLog()
+		logBox.Text = table.concat(LOG_LINES, "\n")
+	end
+
+	-- 右上角：缩小（收起成小按钮）/ 关闭（停止并隐藏面板）
+	local miniBtn = Instance.new("TextButton")
+	miniBtn.Name = "Minimize"
+	miniBtn.Size = UDim2.new(0, 26, 0, 24)
+	miniBtn.Position = UDim2.new(1, -58, 0, 2)
+	miniBtn.BackgroundColor3 = Color3.fromRGB(50, 60, 90)
+	miniBtn.BorderSizePixel = 0
+	miniBtn.Text = "—"
+	miniBtn.TextColor3 = Color3.new(1, 1, 1)
+	miniBtn.Font = Enum.Font.GothamBold
+	miniBtn.TextSize = 16
+	miniBtn.Parent = frame
+
+	local closeBtn = Instance.new("TextButton")
+	closeBtn.Name = "Close"
+	closeBtn.Size = UDim2.new(0, 26, 0, 24)
+	closeBtn.Position = UDim2.new(1, -28, 0, 2)
+	closeBtn.BackgroundColor3 = Color3.fromRGB(150, 50, 50)
+	closeBtn.BorderSizePixel = 0
+	closeBtn.Text = "×"
+	closeBtn.TextColor3 = Color3.new(1, 1, 1)
+	closeBtn.Font = Enum.Font.GothamBold
+	closeBtn.TextSize = 18
+	closeBtn.Parent = frame
+
+	-- 缩成小圆钮（点一下再展开）
+	local restoreBtn = Instance.new("TextButton")
+	restoreBtn.Name = "Restore"
+	restoreBtn.Size = UDim2.new(0, 64, 0, 28)
+	restoreBtn.Position = UDim2.new(1, -84, 0, 20)
+	restoreBtn.BackgroundColor3 = Color3.fromRGB(40, 60, 100)
+	restoreBtn.BackgroundTransparency = 0.1
+	restoreBtn.BorderSizePixel = 0
+	restoreBtn.Text = "AutoTower"
+	restoreBtn.TextColor3 = Color3.fromRGB(190, 220, 255)
+	restoreBtn.Font = Enum.Font.GothamBold
+	restoreBtn.TextSize = 10
+	restoreBtn.Visible = false
+	restoreBtn.Parent = gui
+
+	local minimized = false
+	local function setMinimized(v)
+		minimized = v
+		frame.Visible = not v
+		restoreBtn.Visible = v
+	end
+
+	miniBtn.MouseButton1Click:Connect(function()
+		setMinimized(not minimized)
+	end)
+	restoreBtn.MouseButton1Click:Connect(function()
+		setMinimized(false)
+	end)
+	closeBtn.MouseButton1Click:Connect(function()
+		-- 关闭 = 停止自动放塔/记录 + 隐藏面板（不销毁，随时可再显示）
+		API.Stop()
+		API.StopRecord()
+		gui.Enabled = false
+		log("面板已关闭（执行 JobMgr.ShowPanel() 可重新显示）")
+	end)
+
+	-- 记下这个 gui，供 JobMgr.ShowPanel / HidePanel 使用
+	GUI_REF = { gui = gui, setMinimized = setMinimized, refreshLog = renderLog }
+	renderLog()
+
+	local function makeButton(text, y, x, color, onClick)
+		local b = Instance.new("TextButton")
+		b.Size = UDim2.new(0, 124, 0, 34)
+		b.Position = UDim2.new(0, x, 0, y)
+		b.BackgroundColor3 = color
+		b.BorderSizePixel = 0
+		b.Text = text
+		b.TextColor3 = Color3.new(1, 1, 1)
+		b.Font = Enum.Font.GothamBold
+		b.TextSize = 14
+		b.MouseButton1Click:Connect(onClick)
+		b.Parent = frame
+		return b
+	end
+
+	makeButton("开始回放", 40, 12, Color3.fromRGB(40, 140, 90), function()
+		API.Replay(true)
+		title.Text = "AutoTower v" .. VERSION .. " · 回放中"
+	end)
+
+	makeButton("停止", 40, 146, Color3.fromRGB(150, 50, 50), function()
+		API.Stop()
+		API.StopRecord()
+		title.Text = "AutoTower v" .. VERSION .. " · 已停止"
+	end)
+
+	local recBtn = makeButton("开始记录", 86, 12, Color3.fromRGB(60, 60, 160), function()
+		if not recording then
+			API.Record()
+			recBtn.Text = "停止记录"
+			title.Text = "AutoTower v" .. VERSION .. " · 记录中"
+		else
+			API.StopRecord()
+			recBtn.Text = "开始记录"
+			title.Text = "AutoTower v" .. VERSION .. " · 已记录 " .. #RECORDED .. " 个"
+		end
+	end)
+
+	makeButton("回放记录", 86, 146, Color3.fromRGB(120, 90, 40), function()
+		API.Replay(true)
+	end)
+
+	local info = Instance.new("TextLabel")
+	info.Size = UDim2.new(1, -24, 0, 20)
+	info.Position = UDim2.new(0, 12, 1, -78)
+	info.BackgroundTransparency = 1
+	info.Text = string.format("队列 %d 个 · 记录 %d 个", #(CONFIG.Jobs or {}), #RECORDED)
+	info.TextColor3 = Color3.fromRGB(180, 180, 190)
+	info.Font = Enum.Font.Gotham
+	info.TextSize = 12
+	info.TextXAlignment = Enum.TextXAlignment.Left
+	info.Parent = frame
+
+	return gui
+end
+
+-- ============================================================
+-- 启动
+-- ============================================================
 local globalEnv = (getgenv and getgenv()) or _G
 globalEnv.JobMgr = API
 globalEnv.AutoTower = API
-globalEnv.JOBS_SET = API.SetJobs
+
+if USER_JOBS and #USER_JOBS > 0 then
+	API.SetJobs(USER_JOBS)
+end
 
 pcall(function()
 	if readfile then
@@ -760,17 +930,19 @@ pcall(function()
 	end
 end)
 
--- 直接执行：建面板；若 AutoStart 则直接跑默认队列。
--- gethui / CoreGui 不可用（比如普通 Studio / 运行器无权限）时别崩，降级为忽略面板。
 local function safeBuildPanel()
 	local ok, err = pcall(buildPanel)
 	if not ok then
-		log("面板创建失败（无 gethui/CoreGui 权限，或非执行器环境）：" .. tostring(err))
+		log("面板创建失败（无 gethui/CoreGui 权限或非执行器环境）：" .. tostring(err))
 	end
 end
 
-safeBuildPanel()
-if CONFIG.AutoStart and #(CONFIG.Jobs or {}) > 0 then
-	API.Run(CONFIG.Jobs, true)
+if AUTO_PANEL ~= false then
+	safeBuildPanel()
 end
-log("v" .. VERSION .. " 就绪。点面板“开始”，或 JobMgr.Run({...}) 开始。")
+
+if USER_AUTO_START and #(CONFIG.Jobs or {}) > 0 then
+	API.Start()
+end
+
+log("v" .. VERSION .. " 就绪。记录: JobMgr.Record() -> 手动放塔 -> JobMgr.StopRecord() -> JobMgr.Replay(true)")
