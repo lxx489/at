@@ -89,6 +89,10 @@ local LocalPlayer = Players.LocalPlayer
 local vim = VirtualInputManager
 local ui = UserInputService
 
+local LOG_MAX = 6          -- 面板日志区保留最近几条
+local LOG_LINES = {}       -- 最近的日志（也供 JobMgr.GetLog() 读取）
+local GUI_REF = nil        -- 由 buildPanel 填充：{ gui, setMinimized, refreshLog }
+
 local CONFIG = {
 	Enabled = false,
 	Loop = (AUTO_LOOP ~= false),
@@ -118,8 +122,21 @@ local function normTower(tower)
 end
 
 local function log(...)
+	local parts = {}
+	for i = 1, select("#", ...) do
+		parts[i] = tostring(select(i, ...))
+	end
+	local msg = table.concat(parts, " ")
 	if CONFIG.Verbose then
-		print("[AutoTower]", ...)
+		print("[AutoTower]", msg)
+	end
+	-- 存到最近日志（面板日志区用）
+	table.insert(LOG_LINES, msg)
+	while #LOG_LINES > LOG_MAX do
+		table.remove(LOG_LINES, 1)
+	end
+	if GUI_REF and GUI_REF.refreshLog then
+		GUI_REF.refreshLog()
 	end
 end
 
@@ -588,6 +605,24 @@ function API.AddJobs(list)
 end
 
 -- 面板显示/隐藏（右上角关闭按钮或手动调用）
+function API.GetLog()
+	local out = {}
+	for i, line in ipairs(LOG_LINES) do
+		out[i] = line
+	end
+	return out
+end
+
+function API.ClearLog()
+	for i = #LOG_LINES, 1, -1 do
+		LOG_LINES[i] = nil
+	end
+	if GUI_REF and GUI_REF.refreshLog then
+		GUI_REF.refreshLog()
+	end
+	return API
+end
+
 function API.ShowPanel()
 	if GUI_REF and GUI_REF.gui then
 		GUI_REF.gui.Enabled = true
@@ -698,7 +733,6 @@ API.Version = VERSION
 -- ============================================================
 -- 面板
 -- ============================================================
-GUI_REF = nil -- 由 buildPanel 填充：{ gui = ScreenGui, setMinimized = function(bool) }
 
 local function buildPanel()
 	local parent = (gethui and gethui()) or game:GetService("CoreGui")
@@ -715,7 +749,7 @@ local function buildPanel()
 
 	local frame = Instance.new("Frame")
 	frame.Name = "Main"
-	frame.Size = UDim2.new(0, 280, 0, 200)
+	frame.Size = UDim2.new(0, 280, 0, 250)
 	frame.Position = UDim2.new(1, -300, 0, 20)
 	frame.BackgroundColor3 = Color3.fromRGB(20, 22, 30)
 	frame.BackgroundTransparency = 0.1
@@ -732,6 +766,31 @@ local function buildPanel()
 	title.TextSize = 16
 	title.TextXAlignment = Enum.TextXAlignment.Left
 	title.Parent = frame
+
+	-- 日志区（放在面板下方，跟着缩小/关闭一起走）
+	local logBox = Instance.new("TextBox")
+	logBox.Name = "Log"
+	logBox.Size = UDim2.new(0, 262, 0, 78)
+	logBox.Position = UDim2.new(0, 10, 1, -158)
+	logBox.BackgroundColor3 = Color3.fromRGB(10, 12, 18)
+	logBox.BackgroundTransparency = 0.15
+	logBox.BorderSizePixel = 0
+	logBox.Text = ""
+	logBox.PlaceholderText = "(日志会出现在这里)"
+	logBox.TextColor3 = Color3.fromRGB(190, 200, 215)
+	logBox.Font = Enum.Font.Code
+	logBox.TextSize = 11
+	logBox.TextXAlignment = Enum.TextXAlignment.Left
+	logBox.TextYAlignment = Enum.TextYAlignment.Top
+	logBox.TextWrapped = true
+	logBox.ClearTextOnFocus = false
+	logBox.TextEditable = false
+	logBox.Selectable = true
+	logBox.Parent = frame
+
+	local function renderLog()
+		logBox.Text = table.concat(LOG_LINES, "\n")
+	end
 
 	-- 右上角：缩小（收起成小按钮）/ 关闭（停止并隐藏面板）
 	local miniBtn = Instance.new("TextButton")
@@ -795,7 +854,8 @@ local function buildPanel()
 	end)
 
 	-- 记下这个 gui，供 JobMgr.ShowPanel / HidePanel 使用
-	GUI_REF = { gui = gui, setMinimized = setMinimized }
+	GUI_REF = { gui = gui, setMinimized = setMinimized, refreshLog = renderLog }
+	renderLog()
 
 	local function makeButton(text, y, x, color, onClick)
 		local b = Instance.new("TextButton")
@@ -841,7 +901,7 @@ local function buildPanel()
 
 	local info = Instance.new("TextLabel")
 	info.Size = UDim2.new(1, -24, 0, 20)
-	info.Position = UDim2.new(0, 12, 1, -34)
+	info.Position = UDim2.new(0, 12, 1, -78)
 	info.BackgroundTransparency = 1
 	info.Text = string.format("队列 %d 个 · 记录 %d 个", #(CONFIG.Jobs or {}), #RECORDED)
 	info.TextColor3 = Color3.fromRGB(180, 180, 190)
